@@ -1,0 +1,44 @@
+# 外部探测：Free 项目 7 天无「用户侧数据库请求」会被 pause。
+# 库内 pg_cron 不一定计入 user activity，因此用 GitHub Actions 打 REST RPC + Edge Function。
+#
+# 仓库 Secrets（Settings → Secrets and variables → Actions）：
+#   SUPABASE_URL       可选，缺省为当前项目 URL
+#   SUPABASE_ANON_KEY  必填，填 .env.supabase 里的 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: "0 4,12,20 * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping REST RPC and Edge Function
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          set -euo pipefail
+          URL="${SUPABASE_URL:-https://mcomwlxlgwgejdxnmzzl.supabase.co}"
+          if [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+            echo "Missing GitHub secret SUPABASE_ANON_KEY"
+            exit 1
+          fi
+
+          echo "1/2 REST RPC keep_alive_ping"
+          curl -fsS -X POST "$URL/rest/v1/rpc/keep_alive_ping" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{"p_source":"github_actions"}'
+          echo
+
+          echo "2/2 Edge Function keep-alive"
+          curl -fsS -X POST "$URL/functions/v1/keep-alive" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            -H "Content-Type: application/json"
+          echo
