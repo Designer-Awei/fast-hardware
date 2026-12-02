@@ -58,14 +58,41 @@ function syncVersionFromPackageJson() {
     changedFiles.push('main.js');
   }
 
+  const readmePath = path.join(PROJECT_ROOT, 'README.md');
+  if (fs.existsSync(readmePath)) {
+    const readmeBefore = fs.readFileSync(readmePath, 'utf8');
+    const readmeAfter = readmeBefore.replace(
+      /(img\.shields\.io\/badge\/version-)\d+\.\d+\.\d+(-blue\.svg)/g,
+      `$1${version}$2`
+    );
+    if (readmeAfter !== readmeBefore) {
+      fs.writeFileSync(readmePath, readmeAfter, 'utf8');
+      changedFiles.push('README.md');
+    }
+  }
+
+  /** @type {string[]} */
+  const warnings = [];
+
   const updatePath = path.join(PROJECT_ROOT, 'assets', 'update.txt');
   const updateBefore = fs.readFileSync(updatePath, 'utf8');
   const updateData = JSON.parse(updateBefore);
-  if (Array.isArray(updateData) && updateData[0] && updateData[0].version !== version) {
-    updateData[0].version = version;
-    const updateAfter = `${JSON.stringify(updateData, null, 2)}\n`;
-    fs.writeFileSync(updatePath, updateAfter, 'utf8');
-    changedFiles.push('assets/update.txt');
+  const topRelease = Array.isArray(updateData) ? updateData[0] : null;
+  if (!topRelease || topRelease.version !== version) {
+    warnings.push(
+      `assets/update.txt 首条版本为 ${topRelease?.version || '空'}，尚未新增 ${version} 的系统设置更新日志条目（为避免误覆盖历史版本，已跳过自动改写，请手动在顶部补充）`
+    );
+  } else if (!Array.isArray(topRelease.sections) || topRelease.sections.length === 0) {
+    warnings.push(`assets/update.txt 中 ${version} 条目缺少 sections 内容`);
+  }
+
+  const changelogPath = path.join(PROJECT_ROOT, '0-Change-Log.md');
+  if (fs.existsSync(changelogPath)) {
+    const changelogContent = fs.readFileSync(changelogPath, 'utf8');
+    const versionHeadingRe = new RegExp(`v${version.replace(/\./g, '\\.')}\\b`);
+    if (!versionHeadingRe.test(changelogContent)) {
+      warnings.push(`0-Change-Log.md 中未检测到 v${version} 的变更条目，推送前请补充`);
+    }
   }
 
   if (changedFiles.length > 0) {
@@ -74,7 +101,13 @@ function syncVersionFromPackageJson() {
     console.log(`[sync-version] 已为 ${version}，无需变更`);
   }
 
-  return { version, changedFiles };
+  if (warnings.length > 0) {
+    warnings.forEach((msg) => console.warn(`[sync-version] ⚠️ ${msg}`));
+  } else {
+    console.log(`[sync-version] ✅ 核验通过：index.html / README.md / assets/update.txt / 0-Change-Log.md 均已对齐 v${version}`);
+  }
+
+  return { version, changedFiles, warnings };
 }
 
 if (require.main === module) {
