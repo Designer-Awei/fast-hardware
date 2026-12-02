@@ -360,19 +360,92 @@ body {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 14px;
     padding: 15px 20px;
     border-bottom: 1px solid #e0e0e0;
     background: #fafafa;
+    min-width: 0;
 }
 
 .canvas-header h2 {
     font-size: 16px;
+    font-weight: 600;
+    flex-shrink: 0;
+    white-space: nowrap;
+}
+
+.canvas-wire-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-right: auto;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: #f1f5f9;
+    border: 1px solid #d8e1ec;
+    font-size: 12px;
+    line-height: 1.2;
+    color: #334155;
+    overflow: hidden;
+    white-space: nowrap;
+    user-select: none;
+}
+
+.canvas-wire-status[hidden] {
+    display: none;
+}
+
+.canvas-wire-status.is-selected {
+    background: #eef4ff;
+    border-color: #93b4f8;
+    box-shadow: 0 1px 3px rgba(59, 130, 246, 0.12);
+}
+
+.wire-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: #2e9e45;
+}
+
+.wire-status-end {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+}
+
+.wire-status-comp {
+    max-width: 112px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #475569;
+}
+
+.wire-status-pin {
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-weight: 600;
+    color: #0f172a;
+}
+
+.wire-status-arrow {
+    flex-shrink: 0;
+    color: #94a3b8;
     font-weight: 600;
 }
 
 .canvas-tools {
     display: flex;
     gap: 8px;
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 .tool-btn {
@@ -1220,6 +1293,71 @@ body {
 .model-type-tab.active {
     background: #4b5da8;
     color: #ffffff;
+}
+
+.model-search-wrap {
+    padding: 8px 12px;
+    border-bottom: 1px solid #ececf3;
+    background: #f9f9ff;
+    flex-shrink: 0;
+}
+
+.model-search-input {
+    width: 100%;
+    padding: 6px 10px;
+    border: 1px solid #d8ddee;
+    border-radius: 6px;
+    font-size: 12px;
+    color: #2f3a55;
+    background: #ffffff;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.model-search-input:focus {
+    border-color: #667eea;
+    box-shadow: 0 0 0 2px rgba(102, 126, 234, 0.14);
+}
+
+.model-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.model-vision-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    line-height: 1.5;
+    background: #e8f5e9;
+    color: #2e7d32;
+    font-weight: 600;
+}
+
+.model-manual-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    line-height: 1.5;
+    background: #ede7f6;
+    color: #5e35b1;
+    font-weight: 600;
+}
+
+.model-option.selected .model-vision-badge,
+.model-option.selected .model-manual-badge {
+    background: rgba(25, 118, 210, 0.14);
+    color: #1565c0;
+}
+
+.model-empty-state {
+    padding: 20px 16px;
+    text-align: center;
+    font-size: 12px;
+    color: #7a8194;
+    line-height: 1.6;
 }
 
 .model-dropdown-body {
@@ -3001,6 +3139,21 @@ body {
     width: 100%;
     justify-content: flex-start;
     flex-wrap: nowrap;
+    gap: 10px;
+}
+
+.marketplace-card-actions--shared-backup .btn {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.marketplace-card--shared-backup .marketplace-card-meta--hint {
+    color: #8a94a8;
+    font-size: 12px;
+}
+
+.marketplace-card--shared-backup.marketplace-card--selectable {
+    cursor: pointer;
 }
 
 .marketplace-icon-btn {
@@ -4355,7 +4508,184 @@ body {
     transform: translateX(20px);
 }
 
-/* SiliconFlow 卡片：密钥 + 思考开关同一行（密钥按钮按内容宽，不被 flex 拉长） */
+/* AI 模型服务卡片：与左侧「存储位置」卡片严格两行对称，底边与按钮高度像素对齐 */
+.api-card .card-content.api-card-content {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    padding-bottom: 24px;
+    box-sizing: border-box;
+}
+
+.api-card .api-status {
+    min-height: 44px;
+    margin-bottom: 16px;
+}
+
+.api-card .api-endpoint-row {
+    margin-top: auto;
+    margin-bottom: 0;
+}
+
+.api-card .api-endpoint-input {
+    font-family: 'SF Mono', 'Monaco', 'Inconsolata', 'Roboto Mono', monospace;
+    font-size: 13px;
+    color: #4a5568;
+}
+
+.api-card .api-configure-btn {
+    height: 44px;
+    min-width: 120px;
+    padding: 0 18px;
+    border-radius: 8px;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    white-space: nowrap;
+}
+
+.api-card .api-configure-btn .btn-icon img {
+    filter: brightness(0) invert(1);
+}
+
+/* 自定义圆角服务商下拉选择器（替代原生 select） */
+.llm-custom-select {
+    position: relative;
+    width: 100%;
+}
+
+.llm-select-trigger {
+    width: 100%;
+    min-height: 42px;
+    padding: 8px 12px;
+    border: 1px solid #d8dee9;
+    border-radius: 8px;
+    background: #ffffff;
+    color: #2d3748;
+    font-size: 14px;
+    font-family: inherit;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+    text-align: left;
+}
+
+.llm-select-trigger:hover {
+    border-color: #a3bffa;
+    background: #fafbff;
+}
+
+.llm-custom-select.open .llm-select-trigger,
+.llm-select-trigger:focus {
+    outline: none;
+    border-color: #667eea;
+    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.16);
+}
+
+.llm-select-trigger-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+}
+
+.llm-select-trigger-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+
+.llm-select-chevron {
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    color: #718096;
+    transition: transform 0.2s ease;
+}
+
+.llm-custom-select.open .llm-select-chevron {
+    transform: rotate(180deg);
+    color: #667eea;
+}
+
+.llm-select-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+    padding: 6px;
+    max-height: 236px;
+    overflow-y: auto;
+    z-index: 30;
+    display: none;
+}
+
+.llm-custom-select.open .llm-select-menu {
+    display: block;
+}
+
+.llm-select-option {
+    width: 100%;
+    border: none;
+    background: transparent;
+    border-radius: 7px;
+    padding: 9px 10px;
+    font-size: 13.5px;
+    font-family: inherit;
+    color: #2d3748;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.llm-select-option:hover {
+    background: #f3f5ff;
+    color: #3c4a8a;
+}
+
+.llm-select-option.selected {
+    background: #eef2ff;
+    color: #4c51bf;
+    font-weight: 600;
+}
+
+.llm-select-badge {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: #f0fff4;
+    color: #2f855a;
+    border: 1px solid #c6f6d5;
+}
+
+.llm-select-badge::before {
+    content: '';
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+}
+
 .api-card-actions .api-card-actions-row {
     margin: 10px 0 0;
     display: flex;
@@ -5050,18 +5380,82 @@ kbd.key {
     color: #333;
 }
 
-.settings-modal .form-group input {
+.settings-modal .form-group input,
+.settings-modal .form-group select,
+.settings-modal .form-group textarea {
     width: 100%;
-    padding: 12px;
+    padding: 10px 12px;
     border: 1px solid #ddd;
     border-radius: 6px;
     font-size: 14px;
     font-family: inherit;
+    background: #fff;
+    color: #333;
 }
 
-.settings-modal .form-group input:focus {
+.settings-modal .form-group input:focus,
+.settings-modal .form-group select:focus,
+.settings-modal .form-group textarea:focus {
     outline: none;
     border-color: #667eea;
+}
+
+.settings-modal .form-group textarea {
+    resize: vertical;
+    min-height: 62px;
+    font-size: 13px;
+}
+
+.llm-advanced-details {
+    margin-bottom: 14px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: #f8f9fc;
+    border: 1px solid #e9ecf5;
+}
+
+.llm-advanced-details summary {
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    color: #4f5d7a;
+    user-select: none;
+}
+
+.llm-advanced-details[open] summary {
+    margin-bottom: 10px;
+}
+
+.llm-test-feedback {
+    min-height: 20px;
+    margin-bottom: 12px;
+    font-size: 12px;
+    line-height: 1.5;
+    border-radius: 6px;
+    display: none;
+    padding: 8px 10px;
+}
+
+.llm-test-feedback.show {
+    display: block;
+}
+
+.llm-test-feedback.success {
+    background: #edf7ed;
+    color: #1e4620;
+    border: 1px solid #c8e6c9;
+}
+
+.llm-test-feedback.error {
+    background: #fdeded;
+    color: #5f2120;
+    border: 1px solid #f5c6cb;
+}
+
+.llm-test-feedback.info {
+    background: #eef4ff;
+    color: #2f3a55;
+    border: 1px solid #d0deff;
 }
 
 /* 输入框容器样式 */

@@ -452,6 +452,9 @@ class ProjectTabsManager {
                 }
                 if (project.canvasData.connections && project.canvasData.connections.length > 0) {
                     window.canvasInstance.connections = JSON.parse(JSON.stringify(project.canvasData.connections));
+                    if (typeof window.canvasInstance.rerouteAllConnections === 'function') {
+                        window.canvasInstance.rerouteAllConnections();
+                    }
                 }
 
                 // 恢复视图状态

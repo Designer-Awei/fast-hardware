@@ -1363,8 +1363,16 @@ void loop() {
 
         if (projectData.connections && projectData.connections.length > 0) {
             console.log(`渲染 ${projectData.connections.length} 条连线`);
-            for (const connection of projectData.connections) {
-                targetManager.addConnection(connection);
+            targetManager._isBatchLoadingConnections = true;
+            try {
+                for (const connection of projectData.connections) {
+                    targetManager.addConnection(connection);
+                }
+            } finally {
+                targetManager._isBatchLoadingConnections = false;
+            }
+            if (typeof targetManager.rerouteAllConnections === 'function') {
+                targetManager.rerouteAllConnections();
             }
         } else {
             console.log('没有连线需要渲染');

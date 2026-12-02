@@ -50,7 +50,7 @@
 可视化电路设计界面，支持元件拖拽和连线，实时同步到JSON数据，完整的项目导入导出功能。
 
 ### 🎯 LLM智能助手 (全新功能)
-集成SiliconFlow AI API，支持多种AI模型，提供智能对话界面，支持markdown渲染、代码块高亮、嵌套列表等高级功能，帮助用户解决电路设计和编程问题。
+基于官方 OpenAI SDK 支持多服务商兼容接入（默认小米 MiMo，支持 DeepSeek、通义千问、智谱、Kimi、MiniMax、OpenRouter、OpenAI、Ollama 及自定义服务商），提供智能对话界面，支持 markdown 渲染、代码块高亮、嵌套列表等高级功能，帮助用户解决电路设计和编程问题。
 
 #### ✅ 已完成功能
 - **Skills Agent 主流程**: 对话统一走多轮 skills agent loop，支持按需调用 `scheme_design_skill`、`completion_suggestion_skill`、`wiring_edit_skill` 与 `web_search_exa`
@@ -117,7 +117,7 @@ fast-hardware/
 ### 📊 技术栈
 
 - **前端框架**: Electron 27.0.0 + HTML5 + CSS3 + JavaScript ES6
-- **AI集成**: SiliconFlow API（默认 Qwen3.5-27B 对话；GLM / Qwen / DeepSeek 等在线列表）
+- **AI集成**: 官方 OpenAI SDK 多服务商架构（默认小米 MiMo，支持自定义 BaseURL + API Key 及自动拉取模型列表）
 - **Markdown渲染**: marked.js (业界标准markdown解析引擎)
 - **画布渲染**: HTML5 Canvas API
 - **数据存储**: JSON文件系统 + 本地配置持久化
@@ -131,7 +131,7 @@ fast-hardware/
 - **npm**: ≥ 7.0.0 (开发环境)
 - **内存**: 建议 4GB 以上
 - **存储空间**: 200MB 可用空间
-- **AI功能**: SiliconFlow API密钥 (可选，用于智能助手功能)
+- **AI功能**: 任一 OpenAI 兼容服务商 API 密钥（如小米 MiMo / DeepSeek / 通义千问等，可选，用于智能助手功能）
 
 ### 🚀 快速启动
 
@@ -156,12 +156,11 @@ npm run dev
 ### 🤖 AI功能配置 (可选)
 
 1. **获取API密钥**
-   - 访问 [SiliconFlow](https://siliconflow.cn/) 注册账号
-   - 在控制台获取API密钥
+   - 前往 [小米 MiMo 开放平台](https://platform.xiaomimimo.com/)（或其他 OpenAI 兼容服务商）获取 API 密钥
 
-2. **配置API密钥**
-   - 启动应用后，在设置页面配置API密钥
-   - 支持密钥可见性切换和安全存储
+2. **配置AI模型服务**
+   - 启动应用后，在「系统设置 → AI 模型服务」中选择服务商并配置接口地址与密钥
+   - 支持连接测试、自动同步模型列表及安全本地存储
 
 3. **使用智能助手**
    - 在聊天区与AI助手对话
@@ -237,7 +236,7 @@ npm run clean:dist
 - **[PRD.md](PRD.md)** - 产品需求文档和技术架构
 - **[3-skills_prd.md](feature-prd/3-skills_prd.md)** - Skills 驱动的 LLM 工作流重构规范
 - **[data/README.md](data/README.md)** - 数据结构和元件库说明
-- **[SiliconFlow API](https://siliconflow.cn/)** - AI服务提供商官方文档
+- **[小米 MiMo 开放平台](https://platform.xiaomimimo.com/)** - 默认推荐 AI 服务提供商官方文档
 
 ## 🤝 贡献
 

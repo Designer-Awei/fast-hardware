@@ -366,20 +366,60 @@ contextBridge.exposeInMainWorld('electronAPI', {
   clearApiKey: () => ipcRenderer.invoke('clear-api-key'),
 
   /**
+   * 获取多服务商配置及预设列表（用于设置页配置弹窗）。
+   */
+  getLlmProviderConfig: () => ipcRenderer.invoke('get-llm-provider-config'),
+
+  /**
+   * 保存或切换 AI 服务商配置，并自动刷新模型列表。
+   * @param {{ providerId: string, name?: string, baseUrl?: string, apiKey?: string, defaultModel?: string, manualModels?: string[]|string, setActive?: boolean }} payload
+   */
+  saveLlmProviderConfig: (payload) => ipcRenderer.invoke('save-llm-provider-config', payload),
+
+  /**
+   * 清空指定服务商的密钥与自定义配置。
+   * @param {string} [providerId]
+   */
+  clearLlmProviderConfig: (providerId) => ipcRenderer.invoke('clear-llm-provider-config', providerId),
+
+  /**
+   * 使用临时表单配置测试服务商连通性与模型拉取能力。
+   * @param {{ providerId?: string, baseUrl?: string, apiKey?: string, defaultModel?: string, manualModels?: string[]|string }} payload
+   */
+  testLlmProviderConnection: (payload) => ipcRenderer.invoke('test-llm-provider-connection', payload),
+
+  /**
+   * 监听主进程广播的服务商/模型列表更新事件。
+   * @param {(payload: Record<string, any>) => void} callback
+   * @returns {() => void}
+   */
+  onLlmModelsUpdated: (callback) => {
+    if (typeof callback !== 'function') {
+      return () => {};
+    }
+    const channel = 'llm-models-updated';
+    const handler = (_evt, payload) => {
+      callback(payload && typeof payload === 'object' ? payload : {});
+    };
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  },
+
+  /**
    * 与AI对话
    * @param {Array<{role:string, content: unknown}>} messages
    * @param {string} model
-   * @param {{ siliconFlowEnableThinking?: boolean, stream?: boolean }} [apiOptions] - `stream:false` 关闭 SSE；默认流式
+   * @param {{ stream?: boolean }} [apiOptions] - `stream:false` 关闭 SSE；默认流式
    */
   chatWithAI: (messages, model, apiOptions) =>
     ipcRenderer.invoke('chatWithAI', messages, model, apiOptions ?? {}),
 
   /**
-   * 订阅 SiliconFlow 流式增量（仅 `stream !== false` 时主进程会推送）
+   * 订阅统一 LLM 流式增量（仅 `stream !== false` 时主进程会推送）
    * @param {(payload: { delta?: string }) => void} callback
    * @returns {() => void} 取消订阅
    */
-  onSiliconflowChatStream: (callback) => {
+  onLlmChatStream: (callback) => {
     if (typeof callback !== 'function') {
       return () => {};
     }
@@ -387,12 +427,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     const handler = (_evt, payload) => {
       callback(payload && typeof payload === 'object' ? payload : {});
     };
-    ipcRenderer.on('siliconflow-chat-stream-chunk', handler);
-    return () => ipcRenderer.removeListener('siliconflow-chat-stream-chunk', handler);
+    ipcRenderer.on('llm-chat-stream-chunk', handler);
+    return () => ipcRenderer.removeListener('llm-chat-stream-chunk', handler);
   },
 
   /**
-   * 订阅 Skills Agent **最终合成** 的 SiliconFlow SSE 增量（channel `skills-agent-loop-final-stream-chunk`）
+   * 订阅 Skills Agent **最终合成** 的流式 SSE 增量（channel `skills-agent-loop-final-stream-chunk`）
    * @param {(payload: { delta?: string }) => void} callback
    * @returns {() => void} 取消订阅
    */

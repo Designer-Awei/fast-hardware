@@ -28,6 +28,8 @@ class CanvasManager {
         this.isDraggingComponents = false; // 是否正在拖动元件
         this.dragStartPos = null; // 拖动开始时的鼠标位置
         this.componentsDragStartPos = null; // 拖动开始时各元件的位置
+        this.componentOverlapGap = 12; // 元件主体间最小防重叠净距（世界坐标，覆盖外突引脚）
+        this.isOverlapBlocked = false; // 拖拽期间是否触发了防重叠碰壁反馈
 
         // 连线系统相关属性
         this.pinInteraction = {
@@ -45,6 +47,8 @@ class CanvasManager {
         // 连线管理
         this.connections = []; // 存储所有连线
         this.selectedConnection = null; // 当前选中的连线
+        this.hoveredConnection = null; // 当前悬停的连线
+        this._isBatchLoadingConnections = false; // 项目批量加载期间延迟全量重排
         /** @type {string} */
         this.currentCodePath = '';
         /** @type {string} */
@@ -461,6 +465,10 @@ class CanvasManager {
             state.selectedComponents.map(id => this.components.find(c => c.id === id)).filter(Boolean) : [];
         this.selectedConnection = state.selectedConnection ?
             this.connections.find(c => c.id === state.selectedConnection) : null;
+        this.hoveredConnection = null;
+        this.updateCanvasWireStatusBar();
+
+        this.rerouteAllConnections();
 
         // 重新绘制画布
         this.draw();
@@ -476,6 +484,13 @@ class CanvasManager {
         this.canvas.addEventListener('mousedown', (e) => this.handleMouseDown(e));
         this.canvas.addEventListener('mousemove', (e) => this.handleMouseMove(e));
         this.canvas.addEventListener('mouseup', () => this.handleMouseUp());
+        this.canvas.addEventListener('mouseleave', () => {
+            if (this.hoveredConnection) {
+                this.hoveredConnection = null;
+                this.updateCanvasWireStatusBar();
+                this.draw();
+            }
+        });
         this.canvas.addEventListener('wheel', (e) => this.handleWheel(e));
 
         // 工具栏按钮事件
@@ -602,6 +617,7 @@ class CanvasManager {
         if (!e.shiftKey) {
             const clickedConnection = this.getConnectionAtPosition(worldPos);
             if (clickedConnection) {
+                this.deselectComponent();
                 this.selectConnection(clickedConnection);
                 this.canvas.style.cursor = 'pointer';
                 e.preventDefault();
@@ -614,6 +630,8 @@ class CanvasManager {
         const clickedComponent = this.getComponentAtPosition(worldPos);
 
         if (clickedComponent) {
+            // 点击元件时退出连线选中态，聚焦该元件关联连线
+            this.deselectConnection();
             // 检查是否点击了引脚
             const clickedPin = this.detectPinAtPosition(mousePos);
 
@@ -711,20 +729,28 @@ class CanvasManager {
         }
 
         if (this.isDraggingComponents && this.selectedComponents.length > 0 && this.dragStartPos) {
-            // 拖动多个元件
+            // 拖动多个元件（启用防重叠贴边滑动与碰撞拦截）
             const deltaX = mousePos.x - this.dragStartPos.x;
             const deltaY = mousePos.y - this.dragStartPos.y;
 
-            // 转换为世界坐标的移动距离
+            // 转换为世界坐标的目标移动距离
             const worldDeltaX = deltaX / this.scale;
             const worldDeltaY = deltaY / this.scale;
+
+            const resolved = this.resolveDragDeltaWithoutOverlap(
+                this.selectedComponents,
+                this.componentsDragStartPos,
+                worldDeltaX,
+                worldDeltaY
+            );
+            this.isOverlapBlocked = Boolean(resolved.blocked);
 
             // 更新所有选中的元件位置
             this.selectedComponents.forEach(component => {
                 const originalPos = this.componentsDragStartPos[component.id];
                 if (originalPos) {
-                    component.position.x = originalPos.x + worldDeltaX;
-                    component.position.y = originalPos.y + worldDeltaY;
+                    component.position.x = originalPos.x + resolved.dx;
+                    component.position.y = originalPos.y + resolved.dy;
 
                     // 实时更新相关连线路径
                     this.updateConnectionsForComponent(component.id);
@@ -747,6 +773,8 @@ class CanvasManager {
         } else {
             // 检查鼠标悬停状态
             const hoveredComponent = this.getComponentAtPosition(worldPos);
+            const prevHoveredConnection = this.hoveredConnection;
+            let nextHoveredConnection = null;
 
             if (this.selectedComponents.length > 0) {
                 // 如果有选中元件，检查是否悬停在引脚上
@@ -769,7 +797,8 @@ class CanvasManager {
                 } else if (hoveredComponent && this.selectedComponents.includes(hoveredComponent)) {
                     this.canvas.style.cursor = 'pointer';
                 } else {
-                    this.canvas.style.cursor = 'grab';
+                    nextHoveredConnection = this.getConnectionAtPosition(worldPos);
+                    this.canvas.style.cursor = nextHoveredConnection ? 'pointer' : 'grab';
                     // 清除引脚激活状态
                     if (this.pinInteraction.activePin) {
                         this.pinInteraction.activePin = null;
@@ -780,13 +809,20 @@ class CanvasManager {
                 if (hoveredComponent) {
                     this.canvas.style.cursor = 'pointer';
                 } else {
-                    this.canvas.style.cursor = 'grab';
+                    nextHoveredConnection = this.getConnectionAtPosition(worldPos);
+                    this.canvas.style.cursor = nextHoveredConnection ? 'pointer' : 'grab';
                 }
                 // 清除引脚激活状态
                 if (this.pinInteraction.activePin) {
                     this.pinInteraction.activePin = null;
                     this.draw();
                 }
+            }
+
+            if (nextHoveredConnection !== prevHoveredConnection) {
+                this.hoveredConnection = nextHoveredConnection;
+                this.updateCanvasWireStatusBar();
+                this.draw();
             }
         }
     }
@@ -895,44 +931,52 @@ class CanvasManager {
         }
 
         if (this.isDraggingComponents) {
+            const dragStartSnapshot = this.componentsDragStartPos;
+
             // 结束元件拖动
             this.isDraggingComponents = false;
             this.dragStartPos = null;
             this.componentsDragStartPos = null;
+            this.isOverlapBlocked = false;
             this.canvas.style.cursor = 'pointer';
+
+            // 兜底防重叠校验：若因历史重叠等异常导致松手时仍重叠，则回退至拖拽前位置或最近空位
+            if (this.selectedComponents.length > 0) {
+                const stillColliding = this.doesGroupOverlapOthers(
+                    this.selectedComponents,
+                    (comp) => comp.position
+                );
+                if (stillColliding) {
+                    if (this.selectedComponents.length === 1) {
+                        const comp = this.selectedComponents[0];
+                        const freePos = this.findNearestFreePosition(
+                            comp.data,
+                            comp.position.x,
+                            comp.position.y,
+                            comp.rotation || 0,
+                            new Set([comp.id])
+                        );
+                        comp.position.x = freePos.x;
+                        comp.position.y = freePos.y;
+                    } else if (dragStartSnapshot) {
+                        this.selectedComponents.forEach((comp) => {
+                            const orig = dragStartSnapshot[comp.id];
+                            if (orig) {
+                                comp.position.x = orig.x;
+                                comp.position.y = orig.y;
+                            }
+                        });
+                    }
+                    this.showSaveNotification('元件不能重叠，已自动调整至不重叠位置');
+                }
+            }
 
             // 确保canvas获得焦点，保持键盘事件可用
             this.canvas.focus();
 
-            // 检查是否真的移动了位置，如果有移动则保存新状态
-            let hasMoved = false;
-            if (this.componentsDragStartPos) {
-                for (const component of this.selectedComponents) {
-                    const originalPos = this.componentsDragStartPos[component.id];
-                    if (originalPos && typeof originalPos.x === 'number' && typeof originalPos.y === 'number') {
-                        if (Math.abs(component.position.x - originalPos.x) > 0.1 ||
-                            Math.abs(component.position.y - originalPos.y) > 0.1) {
-                            hasMoved = true;
-                            break;
-                        }
-                    } else {
-                        // 如果没有初始位置记录，认为有移动（可能是刚添加的元件）
-                        hasMoved = true;
-                        break;
-                    }
-                }
-            } else {
-                // 如果没有初始位置记录，认为有移动
-                hasMoved = true;
-            }
-
-            // 拖拽开始时已经保存了状态，这里不需要额外保存
-            // 撤回将回到拖拽前的状态
-
-            // 最终确认连线路径（虽然拖拽过程中已实时更新，但这里确保最终状态正确）
-            this.selectedComponents.forEach(component => {
-                this.updateConnectionsForComponent(component.id);
-            });
+            // 拖拽结束后触发全局正交分轨避障重排，确保元件移动后走线无遮挡、无重合
+            this.rerouteAllConnections();
+            this.draw();
         } else if (this.isDragging) {
             // 结束画布拖拽
             this.isDragging = false;
@@ -1015,6 +1059,237 @@ class CanvasManager {
     }
 
     /**
+     * 计算元件在世界坐标系下的外接包围盒（自动考虑旋转角度）
+     * @param {Object} componentOrData - 元件实例或元件数据对象
+     * @param {{ x: number, y: number }} position - 中心点世界坐标
+     * @param {number} [rotation=0] - 旋转角度（度）
+     * @returns {{ left: number, right: number, top: number, bottom: number, width: number, height: number }}
+     */
+    getComponentWorldBounds(componentOrData, position, rotation = 0) {
+        const data = componentOrData?.data || componentOrData || {};
+        const rawW = data.dimensions?.width || 80;
+        const rawH = data.dimensions?.height || 60;
+        const rad = (((rotation || 0) % 360) * Math.PI) / 180;
+        const absCos = Math.abs(Math.cos(rad));
+        const absSin = Math.abs(Math.sin(rad));
+        const effW = rawW * absCos + rawH * absSin;
+        const effH = rawW * absSin + rawH * absCos;
+        const halfW = effW / 2;
+        const halfH = effH / 2;
+        return {
+            left: position.x - halfW,
+            right: position.x + halfW,
+            top: position.y - halfH,
+            bottom: position.y + halfH,
+            width: effW,
+            height: effH
+        };
+    }
+
+    /**
+     * 判断两个世界包围盒在给定最小净距下是否发生重叠
+     * @param {{ left: number, right: number, top: number, bottom: number }} a
+     * @param {{ left: number, right: number, top: number, bottom: number }} b
+     * @param {number} [minGap=0]
+     * @returns {boolean}
+     */
+    areBoundsOverlapping(a, b, minGap = 0) {
+        const eps = 1e-4;
+        return !(
+            a.right + minGap <= b.left + eps ||
+            a.left + eps >= b.right + minGap ||
+            a.bottom + minGap <= b.top + eps ||
+            a.top + eps >= b.bottom + minGap
+        );
+    }
+
+    /**
+     * 检测一组待移动/待旋转元件是否与画布中其他静止元件发生重叠
+     * @param {Array<Object>} movingComponents - 待检测的元件数组
+     * @param {(comp: Object) => { x: number, y: number }} positionResolver - 解析候选中心位置
+     * @param {((comp: Object) => number)|null} [rotationResolver=null] - 解析候选旋转角度
+     * @param {number} [minGap] - 最小净距
+     * @returns {{ mover: Object, obstacle: Object, moverBounds: Object, obstacleBounds: Object }|null}
+     */
+    doesGroupOverlapOthers(
+        movingComponents,
+        positionResolver,
+        rotationResolver = null,
+        minGap = this.componentOverlapGap
+    ) {
+        const movingIds = new Set(movingComponents.map((c) => c.id));
+        const staticComponents = this.components.filter((c) => !movingIds.has(c.id));
+        if (staticComponents.length === 0) {
+            return null;
+        }
+
+        for (const mover of movingComponents) {
+            const pos = positionResolver(mover);
+            const rot = rotationResolver ? rotationResolver(mover) : (mover.rotation || 0);
+            const moverBounds = this.getComponentWorldBounds(mover, pos, rot);
+
+            for (const obstacle of staticComponents) {
+                const obstacleBounds = this.getComponentWorldBounds(
+                    obstacle,
+                    obstacle.position,
+                    obstacle.rotation || 0
+                );
+                if (this.areBoundsOverlapping(moverBounds, obstacleBounds, minGap)) {
+                    return { mover, obstacle, moverBounds, obstacleBounds };
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 在保证不与静止元件重叠的前提下解析拖拽偏移量（支持单选精确贴边推出与单/多选单轴贴边滑动）
+     * @param {Array<Object>} selectedComponents - 正在拖拽的元件集合
+     * @param {Object<string, { x: number, y: number }>} startPosMap - 拖拽起始坐标映射
+     * @param {number} targetDx - 目标世界 X 偏移
+     * @param {number} targetDy - 目标世界 Y 偏移
+     * @returns {{ dx: number, dy: number, blocked: boolean }}
+     */
+    resolveDragDeltaWithoutOverlap(selectedComponents, startPosMap, targetDx, targetDy) {
+        const minGap = this.componentOverlapGap;
+        const posAt = (dx, dy) => (comp) => {
+            const orig = startPosMap[comp.id] || comp.position;
+            return { x: orig.x + dx, y: orig.y + dy };
+        };
+
+        // 1. 目标位置无重叠，直接放行（也支持快速越过障碍物到达另一侧空位）
+        const directHit = this.doesGroupOverlapOthers(selectedComponents, posAt(targetDx, targetDy), null, minGap);
+        if (!directHit) {
+            return { dx: targetDx, dy: targetDy, blocked: false };
+        }
+
+        // 读取当前已经处在不重叠位置的偏移量
+        const firstComp = selectedComponents[0];
+        const firstOrig = startPosMap[firstComp.id] || firstComp.position;
+        const currentDx = firstComp.position.x - firstOrig.x;
+        const currentDy = firstComp.position.y - firstOrig.y;
+
+        // 2. 单选拖拽时尝试将目标位置精准贴靠到碰撞障碍物的最近无重叠外边缘（保证流畅贴边不留缝）
+        if (selectedComponents.length === 1) {
+            const mover = directHit.mover;
+            const orig = startPosMap[mover.id] || mover.position;
+            const mb = directHit.moverBounds;
+            const ob = directHit.obstacleBounds;
+            const halfW = mb.width / 2;
+            const halfH = mb.height / 2;
+
+            const edgeCandidates = [
+                { dx: (ob.left - minGap - halfW) - orig.x, dy: targetDy },
+                { dx: (ob.right + minGap + halfW) - orig.x, dy: targetDy },
+                { dx: targetDx, dy: (ob.top - minGap - halfH) - orig.y },
+                { dx: targetDx, dy: (ob.bottom + minGap + halfH) - orig.y }
+            ].sort((a, b) => {
+                const distA = Math.hypot(a.dx - targetDx, a.dy - targetDy);
+                const distB = Math.hypot(b.dx - targetDx, b.dy - targetDy);
+                return distA - distB;
+            });
+
+            for (const cand of edgeCandidates) {
+                if (!this.doesGroupOverlapOthers(selectedComponents, posAt(cand.dx, cand.dy), null, minGap)) {
+                    return { dx: cand.dx, dy: cand.dy, blocked: true };
+                }
+            }
+        }
+
+        // 3. 尝试仅沿 X 轴或仅沿 Y 轴滑动（单选与多选通用）
+        const slideCandidates = [
+            { dx: targetDx, dy: currentDy },
+            { dx: currentDx, dy: targetDy }
+        ].sort((a, b) => {
+            const distA = Math.hypot(a.dx - targetDx, a.dy - targetDy);
+            const distB = Math.hypot(b.dx - targetDx, b.dy - targetDy);
+            return distA - distB;
+        });
+
+        for (const cand of slideCandidates) {
+            if (!this.doesGroupOverlapOthers(selectedComponents, posAt(cand.dx, cand.dy), null, minGap)) {
+                return { dx: cand.dx, dy: cand.dy, blocked: true };
+            }
+        }
+
+        // 4. 仍被卡死则停留在上一次合法偏移
+        return { dx: currentDx, dy: currentDy, blocked: true };
+    }
+
+    /**
+     * 以目标点为中心螺旋搜索最近的不与其他元件重叠的合法位置（用于拖放新元件与旋转微调）
+     * @param {Object} componentData - 元件数据
+     * @param {number} targetX - 目标中心 X
+     * @param {number} targetY - 目标中心 Y
+     * @param {number} [rotation=0] - 旋转角度（度）
+     * @param {Set<string>|null} [excludeIds=null] - 需排除的元件实例 ID 集合
+     * @param {number} [minGap] - 最小净距
+     * @param {number} [maxRadius=600] - 最大搜索半径
+     * @returns {{ x: number, y: number, shifted: boolean, found: boolean }}
+     */
+    findNearestFreePosition(
+        componentData,
+        targetX,
+        targetY,
+        rotation = 0,
+        excludeIds = null,
+        minGap = this.componentOverlapGap,
+        maxRadius = 600
+    ) {
+        const others = this.components.filter((c) => !(excludeIds && excludeIds.has(c.id)));
+        const isFree = (cx, cy) => {
+            const bounds = this.getComponentWorldBounds(componentData, { x: cx, y: cy }, rotation);
+            for (const other of others) {
+                const ob = this.getComponentWorldBounds(other, other.position, other.rotation || 0);
+                if (this.areBoundsOverlapping(bounds, ob, minGap)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (isFree(targetX, targetY)) {
+            return { x: targetX, y: targetY, shifted: false, found: true };
+        }
+
+        const step = 10;
+        let best = null;
+        let bestDist = Infinity;
+
+        for (let r = step; r <= maxRadius; r += step) {
+            // 若当前已找到更近解，即可提前终止更外层搜索
+            if (best && r > bestDist) {
+                break;
+            }
+            for (let dx = -r; dx <= r; dx += step) {
+                for (let dy of [-r, r]) {
+                    const dist = Math.hypot(dx, dy);
+                    if (dist > maxRadius || dist >= bestDist) continue;
+                    if (isFree(targetX + dx, targetY + dy)) {
+                        bestDist = dist;
+                        best = { x: targetX + dx, y: targetY + dy };
+                    }
+                }
+            }
+            for (let dy = -r + step; dy <= r - step; dy += step) {
+                for (let dx of [-r, r]) {
+                    const dist = Math.hypot(dx, dy);
+                    if (dist > maxRadius || dist >= bestDist) continue;
+                    if (isFree(targetX + dx, targetY + dy)) {
+                        bestDist = dist;
+                        best = { x: targetX + dx, y: targetY + dy };
+                    }
+                }
+            }
+        }
+
+        if (best) {
+            return { x: best.x, y: best.y, shifted: true, found: true };
+        }
+        return { x: targetX, y: targetY, shifted: false, found: false };
+    }
+
+    /**
      * 选中元件
      * @param {Object} component - 要选中的元件
      */
@@ -1029,6 +1304,7 @@ class CanvasManager {
         // 选中新元件
         this.selectedComponents = [component];
         component.selected = true;
+        this.updateCanvasWireStatusBar();
 
         const direction = this.getDirectionFromRotation(component.rotation || 0);
         console.log(`选中元件: ${component.data.name} (${direction})`);
@@ -1042,6 +1318,7 @@ class CanvasManager {
         if (!this.selectedComponents.includes(component)) {
             this.selectedComponents.push(component);
             component.selected = true;
+            this.updateCanvasWireStatusBar();
             console.log(`添加到多选: ${component.data.name}`);
         }
     }
@@ -1055,6 +1332,7 @@ class CanvasManager {
         if (index > -1) {
             this.selectedComponents.splice(index, 1);
             component.selected = false;
+            this.updateCanvasWireStatusBar();
             console.log(`从多选中移除: ${component.data.name}`);
         }
     }
@@ -1079,6 +1357,7 @@ class CanvasManager {
             component.selected = false;
         });
         this.selectedComponents = [];
+        this.updateCanvasWireStatusBar();
         console.log('取消选中所有元件');
     }
 
@@ -1251,6 +1530,9 @@ class CanvasManager {
         });
 
         this.selectedConnection = null;
+        this.hoveredConnection = null;
+        this.updateCanvasWireStatusBar();
+        this.rerouteAllConnections();
         this.draw();
     }
 
@@ -1267,6 +1549,7 @@ class CanvasManager {
         this.pinInteraction.connectionEditMode = false;
         this.pinInteraction.editingConnection = null;
         this.pinInteraction.editingEnd = null;
+        this.updateCanvasWireStatusBar();
     }
 
     /**
@@ -1511,40 +1794,62 @@ class CanvasManager {
             };
         }
 
-        // 重新计算连线路径
-        connection.path = this.calculateConnectionPath(
-            connection.source.position,
-            connection.target.position
-        );
+        // 重新执行全局正交分轨避障路由
+        this.rerouteAllConnections();
 
         console.log(`连线端点更新: ${connection.source.pinName} -> ${connection.target.pinName}`);
     }
 
     /**
-     * 旋转选中的元件 (逆时针90度)
+     * 旋转选中的元件 (逆时针90度)，旋转前校验是否与其他元件重叠
      */
     rotateSelectedComponent() {
         if (this.selectedComponents.length !== 1) return;
 
         const component = this.selectedComponents[0];
 
+        // 初始化旋转角度和方向
+        const prevRotation = typeof component.rotation === 'undefined' ? 0 : component.rotation;
+        const nextRotation = (prevRotation - 90 + 360) % 360;
+
+        // 校验旋转后是否与其他元件重叠；若仅轻度碰擦则尝试小幅微调到最近不重叠空位，否则拦截旋转
+        let targetPos = { x: component.position.x, y: component.position.y };
+        const collision = this.doesGroupOverlapOthers(
+            [component],
+            () => targetPos,
+            () => nextRotation
+        );
+        if (collision) {
+            const w = component.data?.dimensions?.width || 80;
+            const h = component.data?.dimensions?.height || 60;
+            const maxNudgeDist = Math.max(w, h) * 0.8 + 40;
+            const freePos = this.findNearestFreePosition(
+                component.data,
+                component.position.x,
+                component.position.y,
+                nextRotation,
+                new Set([component.id]),
+                this.componentOverlapGap,
+                maxNudgeDist
+            );
+            if (!freePos.found) {
+                this.showSaveNotification('旋转后将与其他元件重叠，请先移开后再旋转');
+                this.canvas.focus();
+                return;
+            }
+            targetPos = { x: freePos.x, y: freePos.y };
+        }
+
         // 保存状态用于撤回
         this.saveState();
 
-        // 初始化旋转角度和方向
-        if (typeof component.rotation === 'undefined') {
-            component.rotation = 0;
-            component.direction = 'up';
-        }
-
-        // 逆时针旋转90度 (每次减少90度)
-        component.rotation = (component.rotation - 90 + 360) % 360;
-
-        // 根据新的旋转角度更新方向
+        component.position.x = targetPos.x;
+        component.position.y = targetPos.y;
+        component.rotation = nextRotation;
         component.direction = this.getDirectionFromRotation(component.rotation);
 
-        // 旋转后更新相关连线路径
-        this.updateConnectionsForComponent(component.id);
+        // 旋转后重新执行全局正交分轨避障路由
+        this.rerouteAllConnections();
 
         console.log(`逆时针旋转元件 ${component.data.name} 到 ${component.rotation}° (${component.direction})`);
         // 确保canvas获得焦点，保持键盘事件可用
@@ -1612,12 +1917,15 @@ class CanvasManager {
     isPointNearConnection(point, connection) {
         if (!connection.path || connection.path.length < 2) return false;
 
+        // 按画布缩放比例自适应命中容差，确保缩小时依然容易点中或悬停连线
+        const tolerance = Math.max(7, 9 / Math.max(this.scale || 1, 0.35));
+
         // 计算鼠标与连线的最近距离
         for (let i = 0; i < connection.path.length - 1; i++) {
             const start = connection.path[i];
             const end = connection.path[i + 1];
 
-            if (this.distanceToLineSegment(point, start, end) <= 8) { // 8像素容差
+            if (this.distanceToLineSegment(point, start, end) <= tolerance) {
                 return true;
             }
         }
@@ -1712,6 +2020,7 @@ class CanvasManager {
 
         console.log(`选中连线 (可编辑): ${sourcePin} -> ${targetPin}`);
         console.log(`引出线段方向: 起始点${sourceOutletDirection}, 结束点${targetOutletDirection}`);
+        this.updateCanvasWireStatusBar();
     }
 
     /**
@@ -3089,6 +3398,10 @@ void loop() {
      * 绘制画布内容
      */
     drawContent() {
+        // 解析当前悬停或选中连线的端点胶囊状态（用于在绘制引脚时切换原外置文字，并在顶层绘制语义色大胶囊）
+        const activeCapsuleState = this.getActiveWireCapsuleEndpoints();
+        const suppressedPinKeys = activeCapsuleState ? activeCapsuleState.suppressedKeys : null;
+
         // 绘制所有连线
         this.drawConnections();
 
@@ -3099,7 +3412,7 @@ void loop() {
 
         // 绘制所有元件
         this.components.forEach(component => {
-            this.drawComponent(component);
+            this.drawComponent(component, suppressedPinKeys);
         });
 
         // 绘制多选框（如果有多个元件被选中）
@@ -3110,6 +3423,11 @@ void loop() {
         // 绘制连线编辑符号（如果处于编辑模式）
         if (this.pinInteraction.connectionEditMode && this.selectedConnection) {
             this.drawConnectionEditHandles(this.selectedConnection);
+        }
+
+        // 顶层绘制悬停/选中连线两端的顺线朝向语义色大胶囊
+        if (activeCapsuleState && activeCapsuleState.endpoints.length > 0) {
+            this.drawActiveWirePinCapsules(activeCapsuleState);
         }
 
         // 绘制引脚连接器（如果有激活的引脚）
@@ -3188,8 +3506,9 @@ void loop() {
     /**
      * 绘制单个元件
      * @param {Object} component - 元件实例
+     * @param {Set<string>|null} [suppressedPinKeys] - 当前已切换为大胶囊而需隐藏常规标签的引脚键集合
      */
-    drawComponent(component) {
+    drawComponent(component, suppressedPinKeys = null) {
         const { data, position, selected, rotation } = component;
         const { x, y } = position;
 
@@ -3219,7 +3538,7 @@ void loop() {
         this.drawComponentBody(componentRect, data.name, selected);
 
         // 绘制引脚
-        this.drawComponentPins(componentRect, data.pins);
+        this.drawComponentPins(componentRect, data.pins, component.id, suppressedPinKeys);
 
         // 如果元件被选中，绘制选中框
         if (selected) {
@@ -3273,8 +3592,9 @@ void loop() {
      */
     drawSelectionBox(rect) {
         const padding = 6 / this.scale; // 选中框与元件之间的间距
+        const isBlocked = Boolean(this.isDraggingComponents && this.isOverlapBlocked);
 
-        this.ctx.strokeStyle = '#2196f3';
+        this.ctx.strokeStyle = isBlocked ? '#ef4444' : '#2196f3';
         this.ctx.lineWidth = 2 / this.scale;
         this.ctx.setLineDash([5 / this.scale, 5 / this.scale]); // 虚线
 
@@ -3400,8 +3720,9 @@ void loop() {
 
         this.connections.push(connection);
 
-        // 5. 更新wireInfo中的路径
+        // 5. 更新wireInfo中的路径并执行全局正交分轨避障重排
         wireInfo.path = fullPath;
+        this.rerouteAllConnections();
 
         return connection;
     }
@@ -3515,126 +3836,397 @@ void loop() {
     }
 
     /**
-     * 绘制所有连线
+     * 对整张画布的所有连线执行代价感知正交分轨避障重排，并同步每个连线的电气语义配色。
+     * @returns {void}
      */
-    drawConnections() {
-        this.connections.forEach(connection => {
-            this.drawConnection(connection);
-        });
-    }
-
-    /**
-     * 根据宽度倍数计算连线颜色
-     * @param {number} multiplier - 宽度倍数
-     * @returns {string} 颜色字符串
-     */
-    calculateConnectionColor(multiplier) {
-        // 基础颜色：浅蓝色 #2196f3 (RGB: 33, 150, 243)
-        // 目标颜色：深蓝色 #1565c0 (RGB: 21, 101, 192)
-        const baseColor = { r: 33, g: 150, b: 243 };
-        const targetColor = { r: 21, g: 101, b: 192 };
-
-        // 1x倍率使用基础颜色，之后逐渐趋近深蓝色
-        if (multiplier <= 1) {
-            return '#2196f3';
+    rerouteAllConnections() {
+        if (!Array.isArray(this.connections) || this.connections.length === 0) {
+            return;
         }
 
-        // 计算插值比例 (限制最大值为3，避免颜色过于接近)
-        const maxMultiplier = 3;
-        const ratio = Math.min((multiplier - 1) / (maxMultiplier - 1), 1);
+        const router = typeof window !== 'undefined' ? window.FastHardwareWireRouter : null;
 
-        // 线性插值计算RGB值
-        const r = Math.round(baseColor.r + (targetColor.r - baseColor.r) * ratio);
-        const g = Math.round(baseColor.g + (targetColor.g - baseColor.g) * ratio);
-        const b = Math.round(baseColor.b + (targetColor.b - baseColor.b) * ratio);
+        /** @type {Array<{ id: string, connection: Object, source: Object, target: Object }>} */
+        const requests = [];
 
-        // 转换为十六进制颜色字符串
-        return `rgb(${r}, ${g}, ${b})`;
-    }
+        for (const connection of this.connections) {
+            const sourceId = connection.source?.instanceId || connection.source?.componentId;
+            const targetId = connection.target?.instanceId || connection.target?.componentId;
+            const sourceComponent = this.components.find((comp) => comp.id === sourceId);
+            const targetComponent = this.components.find((comp) => comp.id === targetId);
+            if (!sourceComponent || !targetComponent) {
+                continue;
+            }
 
-    /**
-     * 计算连线在指定引脚上的宽度倍数
-     * @param {Object} connection - 连线对象
-     * @param {Object} pin - 引脚信息 (componentId, pinId)
-     * @returns {number} 宽度倍数 (1x, 2x, 3x, ...)
-     */
-    calculateConnectionWidthMultiplier(connection, pin) {
-        // 找到该引脚的所有连线
-        const pinConnections = this.connections.filter(conn => {
-            return (conn.source.componentId === pin.componentId && conn.source.pinId === pin.pinId) ||
-                   (conn.target.componentId === pin.componentId && conn.target.pinId === pin.pinId);
-        });
+            const sourcePinIdentifier = connection.source.pinId || connection.source.pinName;
+            const targetPinIdentifier = connection.target.pinId || connection.target.pinName;
+            const sourcePinPos = this.getRotatedPinPosition(sourceComponent, sourcePinIdentifier);
+            const targetPinPos = this.getRotatedPinPosition(targetComponent, targetPinIdentifier);
+            const sourcePinInfo = this.getPinInfo(sourceComponent, sourcePinIdentifier);
+            const targetPinInfo = this.getPinInfo(targetComponent, targetPinIdentifier);
 
-        // 按照连线ID排序，确保顺序一致
-        pinConnections.sort((a, b) => a.id.localeCompare(b.id));
+            if (!sourcePinPos || !targetPinPos) {
+                continue;
+            }
 
-        // 找到当前连线在排序后的位置
-        const position = pinConnections.findIndex(conn => conn.id === connection.id);
+            connection.source.position = sourcePinPos;
+            connection.target.position = targetPinPos;
+            if (sourcePinInfo) {
+                connection.source.side = sourcePinInfo.side;
+                connection.source.pinType = sourcePinInfo.type;
+            }
+            if (targetPinInfo) {
+                connection.target.side = targetPinInfo.side;
+                connection.target.pinType = targetPinInfo.type;
+            }
 
-        // 宽度倍数 = 1 + (位置 × 0.5) (第一条是1x，第二条是1.5x，第三条是2x，等等)
-        return 1 + (position * 0.5);
-    }
+            // 同步解析电气语义颜色（电源正红、接地黑、数字/I2C 绿、模拟黄、特殊紫）
+            const semanticColor = this.resolveConnectionColor(connection, sourcePinInfo, targetPinInfo);
+            if (!connection.style || typeof connection.style !== 'object') {
+                connection.style = { color: semanticColor, width: 2.4 };
+            } else {
+                connection.style.color = semanticColor;
+            }
 
-    /**
-     * 绘制单条连线
-     * @param {Object} connection - 连线对象
-     */
-    drawConnection(connection) {
-        if (!connection.path || connection.path.length < 2) return;
+            const sourceDir = sourcePinInfo
+                ? this.getPinSideDirection(sourcePinInfo.side, sourceComponent.rotation || 0)
+                : { dx: 1, dy: 0 };
+            const targetDir = targetPinInfo
+                ? this.getPinSideDirection(targetPinInfo.side, targetComponent.rotation || 0)
+                : { dx: -1, dy: 0 };
 
-        this.ctx.save();
-
-        // 计算源引脚和目标引脚的宽度倍数，取最大值
-        const sourceMultiplier = this.calculateConnectionWidthMultiplier(connection, {
-            componentId: connection.source.componentId,
-            pinId: connection.source.pinId
-        });
-        const targetMultiplier = this.calculateConnectionWidthMultiplier(connection, {
-            componentId: connection.target.componentId,
-            pinId: connection.target.pinId
-        });
-        const widthMultiplier = Math.max(sourceMultiplier, targetMultiplier);
-
-        // 基础厚度 (默认2px)
-        const baseThickness = connection.style.thickness || 2;
-        const dynamicThickness = baseThickness * widthMultiplier;
-
-        // 根据选中状态设置样式
-        if (connection.selected) {
-            this.ctx.strokeStyle = '#ff4444'; // 红色（选中状态）
-            this.ctx.lineWidth = (dynamicThickness + 2) / this.scale; // 更粗
-            // 移除虚线，改为红色实线
-        } else {
-            // 根据宽度倍数计算颜色深度
-            this.ctx.strokeStyle = this.calculateConnectionColor(widthMultiplier);
-            this.ctx.lineWidth = dynamicThickness / this.scale;
-        }
-
-        this.ctx.lineCap = 'round';
-        this.ctx.lineJoin = 'round';
-
-        this.ctx.beginPath();
-
-        // 检查是否有有效的路径
-        if (connection.path && connection.path.length >= 2) {
-            // 使用预定义路径
-            connection.path.forEach((point, index) => {
-                if (index === 0) {
-                    this.ctx.moveTo(point.x, point.y);
-                } else {
-                    this.ctx.lineTo(point.x, point.y);
+            requests.push({
+                id: connection.id,
+                connection,
+                source: {
+                    componentId: sourceComponent.id,
+                    pos: sourcePinPos,
+                    dir: sourceDir
+                },
+                target: {
+                    componentId: targetComponent.id,
+                    pos: targetPinPos,
+                    dir: targetDir
                 }
             });
-        } else if (connection.source.position && connection.target.position) {
-            // 使用端点位置
-            this.ctx.moveTo(connection.source.position.x, connection.source.position.y);
-            this.ctx.lineTo(connection.target.position.x, connection.target.position.y);
         }
 
+        if (router && typeof router.routeAllWires === 'function' && requests.length > 0) {
+            const routedMap = router.routeAllWires(this.components, requests);
+            for (const req of requests) {
+                const newPath = routedMap.get(req.id);
+                if (Array.isArray(newPath) && newPath.length >= 2) {
+                    req.connection.path = newPath;
+                    const reg = this.wireSpacingManager?.wireRegistry?.get?.(req.id);
+                    if (reg) {
+                        reg.path = newPath;
+                    }
+                }
+            }
+        } else {
+            // 若路由器未加载，平滑回退到单条正交更新
+            for (const req of requests) {
+                this.updateConnectionPath(req.connection);
+            }
+        }
+    }
+
+    /**
+     * 解析连线的电气语义颜色（对齐元件绘制页 5 类引脚类型，相邻允许同色）。
+     * @param {Object} connection - 连线对象
+     * @param {Object|null} [sourcePinInfo] - 可选已查询的源引脚信息
+     * @param {Object|null} [targetPinInfo] - 可选已查询的目标引脚信息
+     * @returns {string} 颜色十六进制字符串
+     */
+    resolveConnectionColor(connection, sourcePinInfo = null, targetPinInfo = null) {
+        const router = typeof window !== 'undefined' ? window.FastHardwareWireRouter : null;
+
+        let sInfo = sourcePinInfo;
+        let tInfo = targetPinInfo;
+
+        if (!sInfo) {
+            const sourceId = connection.source?.instanceId || connection.source?.componentId;
+            const sourceComponent = this.components.find((comp) => comp.id === sourceId);
+            if (sourceComponent) {
+                sInfo = this.getPinInfo(sourceComponent, connection.source.pinId || connection.source.pinName);
+            }
+            if (!sInfo) {
+                sInfo = { type: connection.source?.pinType, pinName: connection.source?.pinName };
+            }
+        }
+        if (!tInfo) {
+            const targetId = connection.target?.instanceId || connection.target?.componentId;
+            const targetComponent = this.components.find((comp) => comp.id === targetId);
+            if (targetComponent) {
+                tInfo = this.getPinInfo(targetComponent, connection.target.pinId || connection.target.pinName);
+            }
+            if (!tInfo) {
+                tInfo = { type: connection.target?.pinType, pinName: connection.target?.pinName };
+            }
+        }
+
+        if (router && typeof router.resolveWireSemanticColor === 'function') {
+            return router.resolveWireSemanticColor(sInfo, tInfo, connection.style);
+        }
+
+        // 兜底配色映射
+        const types = [sInfo?.type, tInfo?.type];
+        if (types.includes('ground')) return '#212529';
+        if (types.includes('power')) return '#e53935';
+        if (types.includes('analog_io')) return '#d99b00';
+        if (types.includes('special')) return '#7c3aed';
+        return '#2e9e45';
+    }
+
+    /**
+     * 获取当前允许生效的悬停连线：
+     * - 当存在选定（已进入连线屏蔽态 hasDimming = true）时，鼠标悬停在屏蔽中的其他连线上不解除其屏蔽，返回 null；
+     * - 仅允许悬停在当前聚焦集合内（focusedSet）的连线，或非屏蔽态下的任意连线生效。
+     * @param {{ hasDimming: boolean, focusedSet: Set<Object> }|null} [focusState]
+     * @returns {Object|null}
+     */
+    getEffectiveHoveredWire(focusState = null) {
+        if (!this.hoveredConnection) {
+            return null;
+        }
+        const state = focusState || this.getFocusedConnectionsState();
+        if (state.hasDimming && !state.focusedSet.has(this.hoveredConnection)) {
+            return null;
+        }
+        return this.hoveredConnection;
+    }
+
+    /**
+     * 更新画布顶部标题栏的连线状态胶囊（悬停或选中连线时单行显示「元件A：引脚 ↔ 元件B：引脚」，超长自动省略不换行）。
+     * 当已选中某根连线或进入连线屏蔽态时，悬停在被屏蔽的其他连线上不会抢占标题栏显示。
+     * @returns {void}
+     */
+    updateCanvasWireStatusBar() {
+        if (this.isReadOnlyPreview || typeof document === 'undefined') {
+            return;
+        }
+        const bar = document.getElementById('canvas-wire-status');
+        if (!bar) {
+            return;
+        }
+        const effectiveHover = this.getEffectiveHoveredWire();
+        const targetConn = effectiveHover || this.selectedConnection;
+        if (!targetConn) {
+            bar.hidden = true;
+            bar.classList.remove('is-selected');
+            bar.removeAttribute('title');
+            return;
+        }
+
+        const srcId = targetConn.source?.instanceId || targetConn.source?.componentId;
+        const tgtId = targetConn.target?.instanceId || targetConn.target?.componentId;
+        const srcComp = this.components.find((c) => c.id === srcId);
+        const tgtComp = this.components.find((c) => c.id === tgtId);
+
+        const srcCompName = srcComp?.data?.name || srcId || '未知元件';
+        const tgtCompName = tgtComp?.data?.name || tgtId || '未知元件';
+        const srcPinName = targetConn.source?.pinName || targetConn.source?.pinId || '';
+        const tgtPinName = targetConn.target?.pinName || targetConn.target?.pinId || '';
+        const color = this.resolveConnectionColor(targetConn);
+
+        const dotEl = document.getElementById('wire-status-dot');
+        const srcCompEl = document.getElementById('wire-status-src-comp');
+        const srcPinEl = document.getElementById('wire-status-src-pin');
+        const tgtCompEl = document.getElementById('wire-status-tgt-comp');
+        const tgtPinEl = document.getElementById('wire-status-tgt-pin');
+
+        if (dotEl) dotEl.style.backgroundColor = color;
+        if (srcCompEl) srcCompEl.textContent = srcCompName;
+        if (srcPinEl) srcPinEl.textContent = srcPinName ? `：${srcPinName}` : '';
+        if (tgtCompEl) tgtCompEl.textContent = tgtCompName;
+        if (tgtPinEl) tgtPinEl.textContent = tgtPinName ? `：${tgtPinName}` : '';
+
+        bar.title = `${srcCompName}：${srcPinName} ↔ ${tgtCompName}：${tgtPinName}`;
+        bar.classList.toggle('is-selected', Boolean(this.selectedConnection && targetConn === this.selectedConnection));
+        bar.hidden = false;
+    }
+
+    /**
+     * 计算当前处于聚焦高亮与屏蔽状态的连线集合：
+     * - 仅在「点击选中连线」或「选中元件」时触发无关连线淡化屏蔽（hasDimming = true）；
+     * - 鼠标悬停连线不屏蔽其他线条（避免划过密集走线时连续跳变晃眼），仅轻微加粗悬停线并同步标题栏提示。
+     * @returns {{ hasDimming: boolean, focusedSet: Set<Object>, hoveredWire: Object|null }}
+     */
+    getFocusedConnectionsState() {
+        /** @type {Set<Object>} */
+        const focusedSet = new Set();
+
+        if (this.selectedConnection) {
+            focusedSet.add(this.selectedConnection);
+        }
+        if (this.selectedComponents && this.selectedComponents.length > 0) {
+            const selectedIds = new Set(this.selectedComponents.map((c) => c.id));
+            for (const conn of this.connections) {
+                const sId = conn.source?.instanceId || conn.source?.componentId;
+                const tId = conn.target?.instanceId || conn.target?.componentId;
+                if (selectedIds.has(sId) || selectedIds.has(tId)) {
+                    focusedSet.add(conn);
+                }
+            }
+        }
+
+        const hasDimming = focusedSet.size > 0;
+        const effectiveHoveredWire =
+            this.hoveredConnection && (!hasDimming || focusedSet.has(this.hoveredConnection))
+                ? this.hoveredConnection
+                : null;
+
+        return {
+            hasDimming,
+            focusedSet,
+            hoveredWire: effectiveHoveredWire
+        };
+    }
+
+    /**
+     * 绘制所有连线（分层：先绘常规/淡化连线，再在顶层绘选中聚焦连线或悬停微高亮连线）。
+     */
+    drawConnections() {
+        if (!Array.isArray(this.connections) || this.connections.length === 0) {
+            return;
+        }
+
+        const { hasDimming, focusedSet, hoveredWire } = this.getFocusedConnectionsState();
+
+        // 1. 先绘制非顶层连线（仅选中态激活 hasDimming 时淡化无关线至 0.16）
+        for (const connection of this.connections) {
+            if (focusedSet.has(connection) || connection === hoveredWire) {
+                continue;
+            }
+            this.drawConnection(connection, {
+                dimmed: hasDimming,
+                focused: false,
+                hoverOnly: false
+            });
+        }
+
+        // 2. 绘制选中聚焦高亮连线（置于顶层）
+        for (const connection of this.connections) {
+            if (!focusedSet.has(connection) || connection === hoveredWire) {
+                continue;
+            }
+            this.drawConnection(connection, {
+                dimmed: false,
+                focused: true,
+                hoverOnly: false
+            });
+        }
+
+        // 3. 若有鼠标悬停连线，置顶做克制微加粗提示（不引发其他线条屏蔽跳变）
+        if (hoveredWire) {
+            const isAlsoFocused = focusedSet.has(hoveredWire);
+            this.drawConnection(hoveredWire, {
+                dimmed: false,
+                focused: isAlsoFocused,
+                hoverOnly: !isAlsoFocused
+            });
+        }
+    }
+
+    /**
+     * 追踪带流畅圆角的正交折线子路径（Wokwi 风格 arcTo 圆角）。
+     * @param {Array<{ x: number, y: number }>} points - 折线路径点
+     * @param {number} maxRadius - 最大圆角半径（世界坐标）
+     */
+    traceRoundedWirePath(points, maxRadius = 7) {
+        this.ctx.beginPath();
+        this.ctx.moveTo(points[0].x, points[0].y);
+
+        if (points.length === 2) {
+            this.ctx.lineTo(points[1].x, points[1].y);
+            return;
+        }
+
+        for (let i = 1; i < points.length - 1; i++) {
+            const prev = points[i - 1];
+            const curr = points[i];
+            const next = points[i + 1];
+
+            const lenA = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+            const lenB = Math.hypot(next.x - curr.x, next.y - curr.y);
+            const r = Math.min(maxRadius, lenA * 0.45, lenB * 0.45);
+
+            if (r > 0.5) {
+                this.ctx.arcTo(curr.x, curr.y, next.x, next.y, r);
+            } else {
+                this.ctx.lineTo(curr.x, curr.y);
+            }
+        }
+
+        const last = points[points.length - 1];
+        this.ctx.lineTo(last.x, last.y);
+    }
+
+    /**
+     * 绘制单条连线（Wokwi 风格：电气语义色 + 统一细腻线宽 + 流畅圆角 + 白色双层护边 + 选中聚焦高亮）。
+     * @param {Object} connection - 连线对象
+     * @param {{ dimmed?: boolean, focused?: boolean, hoverOnly?: boolean }} [renderState]
+     */
+    drawConnection(connection, renderState = {}) {
+        const pts =
+            Array.isArray(connection.path) && connection.path.length >= 2
+                ? connection.path
+                : connection.source?.position && connection.target?.position
+                  ? [connection.source.position, connection.target.position]
+                  : null;
+        if (!pts) return;
+
+        const isSelected = Boolean(connection.selected || this.selectedConnection === connection);
+        const isHoverOnly = Boolean(renderState.hoverOnly);
+        const isFocused = Boolean(renderState.focused || isSelected);
+        const isDimmed = Boolean(renderState.dimmed && !isFocused && !isHoverOnly);
+
+        const wireColor = this.resolveConnectionColor(connection);
+        const safeScale = Math.max(this.scale || 1, 0.25);
+
+        // 统一精细线宽：悬停仅克制微加粗(+0.6px)不发强光，选中态醒目加粗
+        const baseScreenWidth = isSelected ? 3.4 : isFocused ? 3.0 : isHoverOnly ? 2.9 : 2.3;
+        const wireWidth = baseScreenWidth / safeScale;
+        const haloWidth = wireWidth + (isFocused ? 3.8 : isHoverOnly ? 3.0 : 2.6) / safeScale;
+        const cornerRadius = 7;
+
+        this.ctx.save();
+        this.ctx.lineCap = 'round';
+        this.ctx.lineJoin = 'round';
+        this.ctx.setLineDash([]);
+
+        if (isDimmed) {
+            this.ctx.globalAlpha = 0.16;
+        }
+
+        // 1. 白色外护边（Halo / Casing），令 90° 交叉点呈现清晰层次感
+        this.traceRoundedWirePath(pts, cornerRadius);
+        this.ctx.strokeStyle = isDimmed ? 'rgba(255, 255, 255, 0.55)' : 'rgba(255, 255, 255, 0.92)';
+        this.ctx.lineWidth = haloWidth;
         this.ctx.stroke();
 
-        // 恢复线条样式
-        this.ctx.setLineDash([]);
+        // 2. 仅选中聚焦态添加柔和同色外发光（悬停不发光不晃眼）
+        if (isFocused) {
+            this.ctx.shadowColor = wireColor;
+            this.ctx.shadowBlur = (isSelected ? 7 : 2.5) / safeScale;
+        }
+
+        // 3. 实色主导线
+        this.traceRoundedWirePath(pts, cornerRadius);
+        this.ctx.strokeStyle = wireColor;
+        this.ctx.lineWidth = wireWidth;
+        this.ctx.stroke();
+
+        // 4. 起止端精致引脚焊点（清除阴影后绘制）
+        this.ctx.shadowBlur = 0;
+        const dotRadius = (isFocused || isHoverOnly ? 2.6 : 2.0) / safeScale;
+        this.ctx.fillStyle = wireColor;
+        const startPt = pts[0];
+        const endPt = pts[pts.length - 1];
+        this.ctx.beginPath();
+        this.ctx.arc(startPt.x, startPt.y, dotRadius, 0, Math.PI * 2);
+        this.ctx.arc(endPt.x, endPt.y, dotRadius, 0, Math.PI * 2);
+        this.ctx.fill();
 
         this.ctx.restore();
     }
@@ -3811,23 +4403,27 @@ void loop() {
      * 绘制元件引脚
      * @param {Object} rect - 元件矩形区域
      * @param {Object} pins - 引脚数据
+     * @param {string} [componentId] - 元件实例 ID
+     * @param {Set<string>|null} [suppressedPinKeys] - 当前切换为大胶囊而隐藏原标签的引脚键集合
      */
-    drawComponentPins(rect, pins) {
+    drawComponentPins(rect, pins, componentId = '', suppressedPinKeys = null) {
         if (!pins) return;
 
         const pinCalculator = new CanvasPinPositionCalculator(rect);
         const allPins = pinCalculator.calculateAllPositions(pins);
 
         allPins.forEach(pin => {
-            this.drawPin(pin);
+            this.drawPin(pin, componentId, suppressedPinKeys);
         });
     }
 
     /**
      * 绘制单个引脚
      * @param {Object} pin - 引脚数据
+     * @param {string} [componentId] - 元件实例 ID
+     * @param {Set<string>|null} [suppressedPinKeys] - 当前切换为大胶囊而隐藏原标签的引脚键集合
      */
-    drawPin(pin) {
+    drawPin(pin, componentId = '', suppressedPinKeys = null) {
         const { position, pinName, type, side } = pin;
         const pinSize = 12 / this.scale; // 引脚尺寸（中等尺寸）
 
@@ -3875,8 +4471,170 @@ void loop() {
         this.ctx.lineWidth = 1 / this.scale;
         this.ctx.strokeRect(pinX, pinY, pinWidth, pinHeight);
 
-        // 绘制引脚标签
-        this.drawPinLabel(pin);
+        // 若该引脚当前正处于悬停/选中连线的大胶囊模式，则跳过常规外置标签避免重影
+        const isSuppressed =
+            Boolean(suppressedPinKeys && componentId) &&
+            (suppressedPinKeys.has(`${componentId}::id::${pin.pinId}`) ||
+                suppressedPinKeys.has(`${componentId}::name::${pinName}`));
+        if (!isSuppressed) {
+            this.drawPinLabel(pin);
+        }
+    }
+
+    /**
+     * 获取当前悬停或选中连线两端的引脚胶囊渲染数据与需要隐藏常规标签的引脚键集合。
+     * @returns {{
+     *   connection: Object,
+     *   wireColor: string,
+     *   endpoints: Array<{
+     *     componentId: string,
+     *     pinId: string,
+     *     pinName: string,
+     *     position: { x: number, y: number },
+     *     dir: { dx: number, dy: number },
+     *     isVertical: boolean
+     *   }>,
+     *   suppressedKeys: Set<string>
+     * }|null}
+     */
+    getActiveWireCapsuleEndpoints() {
+        const effectiveHover = this.getEffectiveHoveredWire();
+        const activeConn = effectiveHover || this.selectedConnection;
+        if (!activeConn) {
+            return null;
+        }
+
+        const wireColor = this.resolveConnectionColor(activeConn);
+        /** @type {Set<string>} */
+        const suppressedKeys = new Set();
+        const endpoints = [];
+
+        for (const ep of [activeConn.source, activeConn.target]) {
+            if (!ep) continue;
+            const compId = ep.instanceId || ep.componentId;
+            if (!compId) continue;
+
+            const comp = this.components.find((c) => c.id === compId);
+            const pinIdentifier = ep.pinId || ep.pinName;
+            const pinInfo = comp ? this.getPinInfo(comp, pinIdentifier) : null;
+            const resolvedPinId = pinInfo?.pinId || ep.pinId || '';
+            const resolvedPinName = pinInfo?.pinName || ep.pinName || ep.pinId || '';
+            if (!resolvedPinName) continue;
+
+            const position =
+                (comp ? this.getRotatedPinPosition(comp, resolvedPinId || resolvedPinName) : null) ||
+                ep.position;
+            if (!position) continue;
+
+            const side = pinInfo?.side || ep.side;
+            const dir = side
+                ? this.getPinSideDirection(side, comp?.rotation || 0)
+                : { dx: 1, dy: 0 };
+            const isVertical = Math.abs(dir.dy) > Math.abs(dir.dx);
+
+            if (resolvedPinId) {
+                suppressedKeys.add(`${compId}::id::${resolvedPinId}`);
+            } else {
+                suppressedKeys.add(`${compId}::name::${resolvedPinName}`);
+            }
+
+            endpoints.push({
+                componentId: compId,
+                pinId: resolvedPinId,
+                pinName: resolvedPinName,
+                position,
+                dir,
+                isVertical
+            });
+        }
+
+        if (endpoints.length === 0) {
+            return null;
+        }
+
+        return {
+            connection: activeConn,
+            wireColor,
+            endpoints,
+            suppressedKeys
+        };
+    }
+
+    /**
+     * 在画布顶层绘制悬停或选中连线两端的语义色大胶囊，朝向自动对齐引出线条：
+     * - 水平引出（左/右）为横向胶囊；
+     * - 竖向引出（上/下）为纵向胶囊（逆时针旋转 90°）。
+     * @param {{
+     *   wireColor: string,
+     *   endpoints: Array<{
+     *     pinName: string,
+     *     position: { x: number, y: number },
+     *     dir: { dx: number, dy: number },
+     *     isVertical: boolean
+     *   }>
+     * }} capsuleState
+     * @returns {void}
+     */
+    drawActiveWirePinCapsules(capsuleState) {
+        if (!capsuleState || !Array.isArray(capsuleState.endpoints) || capsuleState.endpoints.length === 0) {
+            return;
+        }
+
+        const safeScale = Math.max(this.scale || 1, 0.35);
+        // 缩放自适应：画布缩小时保持胶囊清晰可读，放大时保持比例克制
+        const uiScale = 1 / Math.min(Math.max(safeScale, 0.55), 1.35);
+        const fontSize = 10 * uiScale;
+        const padX = 6.5 * uiScale;
+        const pillThick = 15.5 * uiScale;
+        const gapFromPin = Math.max(9.5 / safeScale, 9 * uiScale);
+        const fillColor = capsuleState.wireColor === '#d99b00' ? '#c28800' : capsuleState.wireColor;
+
+        this.ctx.save();
+        this.ctx.font = `700 ${fontSize}px "Segoe UI", "Microsoft YaHei", Arial, sans-serif`;
+        this.ctx.textAlign = 'center';
+        this.ctx.textBaseline = 'middle';
+
+        for (const ep of capsuleState.endpoints) {
+            const textWidth = this.ctx.measureText(ep.pinName).width;
+            const pillLen = Math.max(24 * uiScale, textWidth + padX * 2);
+
+            const nx = ep.isVertical ? 0 : (ep.dir.dx >= 0 ? 1 : -1);
+            const ny = ep.isVertical ? (ep.dir.dy >= 0 ? 1 : -1) : 0;
+
+            const cx = ep.position.x + nx * (gapFromPin + pillLen / 2);
+            const cy = ep.position.y + ny * (gapFromPin + pillLen / 2);
+            // 竖向引出的线条对应胶囊逆时针旋转 90°，横向引出保持 0°
+            const angle = ep.isVertical ? -Math.PI / 2 : 0;
+
+            this.ctx.save();
+            this.ctx.translate(cx, cy);
+            if (angle !== 0) {
+                this.ctx.rotate(angle);
+            }
+
+            // 语义色胶囊主体 + 柔和阴影
+            this.ctx.shadowColor = 'rgba(15, 23, 42, 0.24)';
+            this.ctx.shadowBlur = 5 * uiScale;
+            this.ctx.shadowOffsetX = 0;
+            this.ctx.shadowOffsetY = 0;
+            this.roundedRect(-pillLen / 2, -pillThick / 2, pillLen, pillThick, pillThick / 2);
+            this.ctx.fillStyle = fillColor;
+            this.ctx.fill();
+
+            // 白色外描边（清除阴影确保边缘利落）
+            this.ctx.shadowBlur = 0;
+            this.ctx.strokeStyle = '#ffffff';
+            this.ctx.lineWidth = 1.8 * uiScale;
+            this.ctx.stroke();
+
+            // 高对比纯白加粗引脚名
+            this.ctx.fillStyle = '#ffffff';
+            this.ctx.fillText(ep.pinName, 0, 0.4 * uiScale);
+
+            this.ctx.restore();
+        }
+
+        this.ctx.restore();
     }
 
     /**
@@ -4012,10 +4770,16 @@ void loop() {
             const worldX = Math.round((canvasX - this.offsetX) / this.scale);
             const worldY = Math.round((canvasY - this.offsetY) / this.scale);
 
-            // 创建元件实例
-            this.addComponent(componentData, worldX, worldY);
+            // 拖放新元件时校验防重叠：若目标处已被占用则自动放置到附近空位
+            const placement = this.findNearestFreePosition(componentData, worldX, worldY, 0);
 
-            console.log(`元件 "${componentData.name}" 已放置在位置 (${worldX}, ${worldY})`);
+            // 创建元件实例
+            this.addComponent(componentData, placement.x, placement.y);
+            if (placement.shifted) {
+                this.showSaveNotification('目标位置已有元件，已自动放置到附近空位');
+            }
+
+            console.log(`元件 "${componentData.name}" 已放置在位置 (${placement.x}, ${placement.y})`);
 
         } catch (error) {
             console.error('放置元件失败:', error);
@@ -4236,25 +5000,17 @@ void loop() {
         this.wireSpacingManager.registerWire(connectionInstance.id, wireInfo);
 
         /**
-         * 程序化/导入仅两点路径时与手动连线一致：按引脚与正交算法重算 path（避免长期停留在「直线」直到拖动元件）。
-         * 若外部已传入多折点路径（>2 且非纯两点退化），则保留原样。
+         * 统一由代价感知正交分轨路由器重排（批量加载项目期间由外部完成后统一执行一次 rerouteAllConnections）。
          */
-        const rawPath = connectionData.path;
-        const shouldOrthogonalize =
-            !Array.isArray(rawPath) || rawPath.length < 2 || rawPath.length === 2;
-        if (shouldOrthogonalize) {
-            this.updateConnectionPath(connectionInstance);
-            const reg = this.wireSpacingManager.wireRegistry.get(connectionInstance.id);
-            if (reg) {
-                reg.path = connectionInstance.path;
-            }
+        if (!this._isBatchLoadingConnections) {
+            this.rerouteAllConnections();
         }
 
-        // 标记项目为已修改
-        this.markProjectAsModified();
-
-        // 触发重新渲染，确保连线立即可见
-        this.draw();
+        // 标记项目为已修改（批量加载项目不触发修改标记）
+        if (!this._isBatchLoadingConnections) {
+            this.markProjectAsModified();
+            this.draw();
+        }
 
         return connectionInstance;
     }
@@ -4265,6 +5021,9 @@ void loop() {
     clearComponents() {
         this.components = [];
         this.connections = []; // 同时清除连线
+        this.selectedConnection = null;
+        this.hoveredConnection = null;
+        this.updateCanvasWireStatusBar();
 
         // 清理间距管理器的状态
         this.wireSpacingManager.sideWires.clear();

@@ -4,20 +4,19 @@
  */
 
 const { spawn } = require('child_process');
+/** 直接解析项目本地 electron 可执行文件路径，避免经过 cmd/npx 多层套娃透传 SW_HIDE */
+const electronBinary = require('electron');
 
 console.log('🚀 启动Electron应用（无热重载模式）...');
 console.log('💡 此模式下不会因为文件变化而重启应用');
 console.log('💡 适合测试元件覆盖功能');
 console.log('⏹️  按 Ctrl+C 停止应用\n');
 
-// Windows环境下使用正确的命令
-const command = process.platform === 'win32' ? 'npx.cmd' : 'npx';
-const args = ['electron', '.'];
-
-const electronProcess = spawn(command, args, {
+const electronProcess = spawn(electronBinary, ['.'], {
   stdio: 'inherit',
   env: { ...process.env, NODE_ENV: 'development' },
-  shell: true,
+  shell: false,
+  windowsHide: false,
   detached: false
 });
 

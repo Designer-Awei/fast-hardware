@@ -16,10 +16,10 @@
     "dist": "node scripts/build-dist.js",
     "check-platform": "node platform-check.js",
     "error-help": "node error-handler.js",
-    "test:live-skill-completion": "node test-cases/live-skill-completion-suggestion-siliconflow.js",
-    "test:live-skill-scheme": "node test-cases/live-skill-scheme-design-siliconflow.js",
-    "test:live-skill-wiring": "node test-cases/live-skill-wiring-edit-siliconflow.js",
-    "test:live-skill-firmware": "node test-cases/live-skill-firmware-codegen-siliconflow.js",
+    "test:live-skill-completion": "node test-cases/live-skill-completion-suggestion.js",
+    "test:live-skill-scheme": "node test-cases/live-skill-scheme-design.js",
+    "test:live-skill-wiring": "node test-cases/live-skill-wiring-edit.js",
+    "test:live-skill-firmware": "node test-cases/live-skill-firmware-codegen.js",
     "test:e2e": "npm --prefix e2e test",
     "test:e2e:electron": "npm --prefix e2e run test:electron",
     "cli": "node cli/index.js"
@@ -73,6 +73,7 @@
       "**/*",
       "!data",
       "!dist",
+      "!temp/**",
       "!*.md",
       "!package-lock.json",
       "!cross-platform-runner.js",
@@ -207,8 +208,10 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.104.0",
     "electron-updater": "^6.8.3",
+    "libsodium-wrappers": "^0.7.15",
     "marked": "^16.3.0",
     "mcporter": "^0.7.3",
+    "openai": "^7.66.0",
     "pathfinding": "^0.4.18"
   }
 }

@@ -90,13 +90,6 @@ class SettingsManager {
                 this.saveAutoCheckUpdates(event.target.checked);
             });
         }
-
-        const sfThinkingToggle = document.getElementById('siliconflow-enable-thinking-toggle');
-        if (sfThinkingToggle) {
-            sfThinkingToggle.addEventListener('change', (event) => {
-                this.saveSiliconFlowEnableThinking(event.target.checked);
-            });
-        }
     }
 
     /**
@@ -109,10 +102,8 @@ class SettingsManager {
         // 加载元件库路径设置
         this.loadComponentLibPath();
 
-        // 加载API密钥状态
+        // 加载 AI 服务商配置状态
         this.loadApiKeyStatus();
-
-        this.loadSiliconFlowEnableThinking();
 
         // 加载版本与更新状态
         this.loadVersionInfo();
@@ -316,7 +307,7 @@ class SettingsManager {
     }
 
     /**
-     * 创建API密钥输入模态框
+     * 创建多服务商 AI 配置模态框（支持预设服务商与自定义 Base URL + API Key）
      */
     createApiKeyModal() {
         const modal = document.createElement('div');
@@ -325,105 +316,253 @@ class SettingsManager {
             <div class="settings-modal-backdrop"></div>
             <div class="settings-modal-content">
                 <div class="settings-modal-header">
-                    <h3>配置 SiliconFlow API 密钥</h3>
+                    <h3>配置 AI 模型服务</h3>
                     <button class="settings-modal-close" id="api-key-modal-close">&times;</button>
                 </div>
                 <div class="settings-modal-body">
                     <div class="form-group">
+                        <label>服务商</label>
+                        <div class="llm-custom-select" id="llm-provider-custom-select">
+                            <button type="button" class="llm-select-trigger" id="llm-provider-trigger" aria-haspopup="listbox" aria-expanded="false">
+                                <span class="llm-select-trigger-main">
+                                    <span class="llm-select-trigger-label" id="llm-provider-trigger-label">加载中...</span>
+                                    <span class="llm-select-badge" id="llm-provider-trigger-badge" style="display:none;">已配置</span>
+                                </span>
+                                <svg class="llm-select-chevron" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                                    <path d="M5.5 7.5L10 12L14.5 7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                                </svg>
+                            </button>
+                            <div class="llm-select-menu" id="llm-provider-menu" role="listbox"></div>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="llm-base-url-input">接口地址（Base URL）</label>
+                        <input type="url" id="llm-base-url-input" placeholder="例如 https://api.xiaomimimo.com/v1" />
+                        <small class="form-hint" id="llm-base-url-hint">支持任意 OpenAI 兼容协议的服务商或本地 Ollama。</small>
+                    </div>
+                    <div class="form-group">
                         <label for="api-key-input">API 密钥</label>
                         <div class="input-with-icon">
-                            <input type="password" id="api-key-input" placeholder="请输入您的 SiliconFlow API 密钥" />
+                            <input type="password" id="api-key-input" placeholder="请输入 API 密钥" />
                             <button type="button" class="visibility-toggle" id="visibility-toggle" title="显示API密钥" aria-label="显示API密钥">
-                                <span class="eye-icon"><img src="" alt="显示或隐藏密钥" width="20" height="20" data-icon="eye"></span>
+                                <span class="eye-icon"><img src="" alt="显示或隐藏密钥" width="20" height="20" data-icon="eye-off"></span>
                             </button>
                         </div>
                         <small class="form-hint">
-                            您的API密钥将安全地存储在本地，不会上传到任何服务器。
-                            <a href="#" id="get-api-key-link">获取API密钥</a>
-                            <br />
-                            <span class="invite-code-line">
-                                注册 SiliconFlow 时可使用作者邀请码
-                                <span class="invite-code-inline">
-                                    <strong id="invite-code-text">2RuIa96A</strong>
-                                    <button type="button" class="inline-icon-button" id="copy-invite-code" title="复制邀请码" aria-label="复制邀请码">
-                                        <img src="" alt="复制邀请码" width="14" height="14" data-icon="copy">
-                                    </button>
-                                </span>
-                            </span>
+                            密钥仅保存在本地设备，不会上传到应用服务器。
+                            <a href="#" id="get-api-key-link" style="display:none;">获取 API 密钥</a>
                         </small>
                     </div>
+                    <details class="llm-advanced-details" id="llm-advanced-details">
+                        <summary>高级：手动指定模型 ID（可选）</summary>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <textarea id="llm-manual-models-input" placeholder="若自定义网关未开放 /models 接口，可在此填模型 ID（逗号或换行分隔），例如：&#10;mimo-v2.6-flash&#10;deepseek-chat"></textarea>
+                        </div>
+                    </details>
+                    <div class="llm-test-feedback" id="llm-test-feedback"></div>
                 </div>
                 <div class="settings-modal-footer">
-                    <button class="settings-btn secondary" id="api-key-modal-clear">清空密钥</button>
+                    <button class="settings-btn secondary" id="api-key-modal-clear">清空配置</button>
+                    <button class="settings-btn secondary" id="api-key-modal-test">测试连接</button>
                     <button class="settings-btn primary" id="api-key-modal-save">保存</button>
                 </div>
             </div>
         `;
 
-        // 绑定模态框事件
         const closeBtn = modal.querySelector('#api-key-modal-close');
         const clearBtn = modal.querySelector('#api-key-modal-clear');
+        const testBtn = modal.querySelector('#api-key-modal-test');
         const saveBtn = modal.querySelector('#api-key-modal-save');
         const backdrop = modal.querySelector('.settings-modal-backdrop');
-        const getApiKeyLink = modal.querySelector('#get-api-key-link');
-        const copyInviteCodeBtn = modal.querySelector('#copy-invite-code');
-        const visibilityToggle = modal.querySelector('#visibility-toggle');
+        const customSelect = modal.querySelector('#llm-provider-custom-select');
+        const providerTrigger = modal.querySelector('#llm-provider-trigger');
+        const providerTriggerLabel = modal.querySelector('#llm-provider-trigger-label');
+        const providerTriggerBadge = modal.querySelector('#llm-provider-trigger-badge');
+        const providerMenu = modal.querySelector('#llm-provider-menu');
+        const baseUrlInput = modal.querySelector('#llm-base-url-input');
         const apiKeyInput = modal.querySelector('#api-key-input');
+        const manualModelsInput = modal.querySelector('#llm-manual-models-input');
+        const advancedDetails = modal.querySelector('#llm-advanced-details');
+        const getApiKeyLink = modal.querySelector('#get-api-key-link');
+        const visibilityToggle = modal.querySelector('#visibility-toggle');
+        const feedbackEl = modal.querySelector('#llm-test-feedback');
+
+        /** @type {Map<string, any>} */
+        const providerMap = new Map();
+        /** @type {Map<string, { baseUrl: string, apiKey: string, manualModelsText: string }>} */
+        const draftByProvider = new Map();
+        let currentProviderId = '';
+        let currentHintUrl = '';
 
         this.initializeScopedIconPaths(modal);
 
+        const setDropdownOpen = (isOpen) => {
+            if (!customSelect || !providerTrigger) return;
+            customSelect.classList.toggle('open', isOpen);
+            providerTrigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+        };
+
+        const setFeedback = (text, kind = 'info') => {
+            if (!feedbackEl) return;
+            if (!text) {
+                feedbackEl.className = 'llm-test-feedback';
+                feedbackEl.textContent = '';
+                return;
+            }
+            feedbackEl.className = `llm-test-feedback show ${kind}`;
+            feedbackEl.textContent = text;
+        };
+
+        const stashCurrentDraft = () => {
+            if (!currentProviderId) return;
+            draftByProvider.set(currentProviderId, {
+                baseUrl: baseUrlInput?.value || '',
+                apiKey: apiKeyInput?.value || '',
+                manualModelsText: manualModelsInput?.value || ''
+            });
+        };
+
+        const syncTriggerAndMenuSelection = (providerId) => {
+            const p = providerMap.get(providerId);
+            if (providerTriggerLabel) {
+                providerTriggerLabel.textContent = p?.name || providerId;
+            }
+            if (providerTriggerBadge) {
+                providerTriggerBadge.style.display = p?.isConfigured ? 'inline-flex' : 'none';
+            }
+            if (providerMenu) {
+                providerMenu.querySelectorAll('.llm-select-option').forEach((opt) => {
+                    opt.classList.toggle('selected', opt.dataset.providerId === providerId);
+                });
+            }
+        };
+
+        const applyProviderToForm = (providerId) => {
+            const p = providerMap.get(providerId);
+            if (!p) return;
+            currentProviderId = providerId;
+            syncTriggerAndMenuSelection(providerId);
+            const draft = draftByProvider.get(providerId);
+            baseUrlInput.value = draft ? draft.baseUrl : (p.baseUrl || p.defaultBaseUrl || '');
+            apiKeyInput.value = draft ? draft.apiKey : (p.apiKey || '');
+            apiKeyInput.placeholder = p.keyPlaceholder || '请输入 API 密钥';
+            apiKeyInput.type = 'password';
+            if (visibilityToggle) {
+                this.updateVisibilityToggleIcon(visibilityToggle, 'eye-off');
+                visibilityToggle.setAttribute('aria-label', '显示API密钥');
+                visibilityToggle.setAttribute('title', '显示API密钥');
+            }
+            const manualText = draft
+                ? draft.manualModelsText
+                : (Array.isArray(p.manualModels) ? p.manualModels.join('\n') : '');
+            manualModelsInput.value = manualText;
+            if (advancedDetails) {
+                advancedDetails.open = Boolean(manualText.trim());
+            }
+            currentHintUrl = p.keyHintUrl || '';
+            if (getApiKeyLink) {
+                if (currentHintUrl) {
+                    getApiKeyLink.style.display = 'inline';
+                    getApiKeyLink.textContent = p.keyHintLabel || '获取 API 密钥';
+                } else {
+                    getApiKeyLink.style.display = 'none';
+                }
+            }
+            setFeedback('');
+        };
+
+        const collectPayload = () => {
+            const providerId = currentProviderId || 'mimo';
+            const p = providerMap.get(providerId) || {};
+            return {
+                providerId,
+                name: p.name || providerId,
+                baseUrl: baseUrlInput.value.trim(),
+                apiKey: apiKeyInput.value.trim(),
+                manualModels: manualModelsInput.value.trim(),
+                setActive: true
+            };
+        };
+
+        modal._populateProviders = (config) => {
+            const providers = Array.isArray(config?.providers) ? config.providers : [];
+            providerMap.clear();
+            if (providerMenu) {
+                providerMenu.innerHTML = '';
+            }
+            providers.forEach((p) => {
+                providerMap.set(p.id, p);
+                if (!providerMenu) return;
+                const opt = document.createElement('button');
+                opt.type = 'button';
+                opt.className = 'llm-select-option';
+                opt.setAttribute('role', 'option');
+                opt.dataset.providerId = p.id;
+                const labelSpan = document.createElement('span');
+                labelSpan.textContent = p.name;
+                opt.appendChild(labelSpan);
+                if (p.isConfigured) {
+                    const badge = document.createElement('span');
+                    badge.className = 'llm-select-badge';
+                    badge.textContent = '已配置';
+                    opt.appendChild(badge);
+                }
+                opt.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    if (p.id !== currentProviderId) {
+                        stashCurrentDraft();
+                        applyProviderToForm(p.id);
+                    }
+                    setDropdownOpen(false);
+                });
+                providerMenu.appendChild(opt);
+            });
+            const activeId = config?.activeProviderId || providers[0]?.id || 'mimo';
+            applyProviderToForm(activeId);
+        };
+
         const closeModal = () => {
+            setDropdownOpen(false);
             modal.classList.remove('show');
             setTimeout(() => {
-                document.body.removeChild(modal);
+                if (modal.parentNode) {
+                    document.body.removeChild(modal);
+                }
             }, 300);
         };
 
         closeBtn.addEventListener('click', closeModal);
         backdrop.addEventListener('click', closeModal);
 
-        clearBtn?.addEventListener('click', async () => {
-            const confirmed = window.confirm('确认要清空本地保存的 SiliconFlow API 密钥吗？此操作不会影响您在 SiliconFlow 官网的账号。');
-            if (!confirmed) {
-                return;
-            }
+        providerTrigger?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const isOpen = customSelect?.classList.contains('open');
+            setDropdownOpen(!isOpen);
+        });
 
-            clearBtn.disabled = true;
-            clearBtn.textContent = '清空中...';
-            try {
-                const result = await this.clearApiKey();
-                apiKeyInput.value = '';
-                apiKeyInput.type = 'password';
-                if (visibilityToggle) {
-                    this.updateVisibilityToggleIcon(visibilityToggle, 'eye-off');
-                    visibilityToggle.setAttribute('aria-label', '显示API密钥');
-                    visibilityToggle.setAttribute('title', '显示API密钥');
-                }
-                this.updateApiKeyStatus(false);
-                this.showNotification(`API密钥已清空${result?.path ? `：${result.path}` : ''}`, 'success');
-                closeModal();
-            } catch (error) {
-                console.error('清空API密钥失败:', error);
-                this.showNotification('清空API密钥失败，请重试', 'error');
-                clearBtn.disabled = false;
-                clearBtn.textContent = '清空密钥';
+        modal.addEventListener('click', (e) => {
+            if (customSelect && !customSelect.contains(e.target)) {
+                setDropdownOpen(false);
             }
         });
 
-        getApiKeyLink.addEventListener('click', (e) => {
+        modal.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && customSelect?.classList.contains('open')) {
+                e.stopPropagation();
+                setDropdownOpen(false);
+            }
+        });
+
+        getApiKeyLink?.addEventListener('click', (e) => {
             e.preventDefault();
+            if (!currentHintUrl) return;
             if (window.electronAPI && window.electronAPI.openExternal) {
-                window.electronAPI.openExternal('https://siliconflow.cn/');
+                window.electronAPI.openExternal(currentHintUrl);
             } else {
-                window.open('https://siliconflow.cn/', '_blank');
+                window.open(currentHintUrl, '_blank');
             }
         });
 
-        copyInviteCodeBtn?.addEventListener('click', async () => {
-            await this.copyInviteCode('2RuIa96A');
-        });
-
-        // 可见性切换功能
         visibilityToggle.addEventListener('click', () => {
             const isVisible = apiKeyInput.type === 'text';
             apiKeyInput.type = isVisible ? 'password' : 'text';
@@ -432,28 +571,93 @@ class SettingsManager {
             visibilityToggle.setAttribute('title', isVisible ? '显示API密钥' : '隐藏API密钥');
         });
 
-        saveBtn.addEventListener('click', () => {
-            const apiKey = modal.querySelector('#api-key-input').value.trim();
-            if (apiKey) {
-                // 显示保存中状态
-                saveBtn.disabled = true;
-                saveBtn.textContent = '保存中...';
+        testBtn?.addEventListener('click', async () => {
+            const payload = collectPayload();
+            testBtn.disabled = true;
+            testBtn.textContent = '测试中...';
+            setFeedback('正在测试连接并拉取模型列表...', 'info');
+            try {
+                const res = await window.electronAPI.testLlmProviderConnection(payload);
+                if (res && res.success) {
+                    setFeedback(`✅ ${res.message}`, 'success');
+                } else {
+                    setFeedback(`❌ ${res?.error || '连接失败'}`, 'error');
+                }
+            } catch (err) {
+                setFeedback(`❌ ${err?.message || '连接测试失败'}`, 'error');
+            } finally {
+                testBtn.disabled = false;
+                testBtn.textContent = '测试连接';
+            }
+        });
 
-                this.saveApiKey(apiKey)
-                    .then(() => {
-                        this.updateApiKeyStatus(true);
-                        this.showNotification('API密钥已保存到env.local文件', 'success');
-                        closeModal();
-                    })
-                    .catch(error => {
-                        console.error('保存失败:', error);
-                        this.showNotification('保存失败，请重试', 'error');
-                        // 恢复按钮状态
-                        saveBtn.disabled = false;
-                        saveBtn.textContent = '保存';
-                    });
-            } else {
-                this.showNotification('请输入有效的API密钥', 'error');
+        clearBtn?.addEventListener('click', async () => {
+            const providerId = currentProviderId || 'mimo';
+            const p = providerMap.get(providerId);
+            const confirmed = window.confirm(`确认要清空「${p?.name || providerId}」的本地配置吗？`);
+            if (!confirmed) {
+                return;
+            }
+
+            clearBtn.disabled = true;
+            clearBtn.textContent = '清空中...';
+            try {
+                const res = await window.electronAPI.clearLlmProviderConfig(providerId);
+                if (!res || !res.success) {
+                    throw new Error(res?.error || '清空失败');
+                }
+                this.applyProviderStatus(res.activeProvider);
+                this.showNotification(`已清空「${p?.name || providerId}」的配置`, 'success');
+                closeModal();
+            } catch (error) {
+                console.error('清空服务商配置失败:', error);
+                this.showNotification(`清空失败：${error.message}`, 'error');
+                clearBtn.disabled = false;
+                clearBtn.textContent = '清空配置';
+            }
+        });
+
+        saveBtn.addEventListener('click', async () => {
+            const payload = collectPayload();
+            const preset = providerMap.get(payload.providerId);
+            if (!payload.baseUrl) {
+                setFeedback('请填写接口地址（Base URL）', 'error');
+                return;
+            }
+            if (preset?.requiresApiKey && !payload.apiKey) {
+                setFeedback(`请填写 ${preset.name} 的 API 密钥`, 'error');
+                return;
+            }
+
+            saveBtn.disabled = true;
+            saveBtn.textContent = '保存并同步...';
+            setFeedback('正在保存配置并刷新模型列表...', 'info');
+            try {
+                const res = await window.electronAPI.saveLlmProviderConfig(payload);
+                if (!res || !res.success) {
+                    throw new Error(res?.error || '保存失败');
+                }
+                this.applyProviderStatus(res.activeProvider);
+                const count = Array.isArray(res.catalog?.models) ? res.catalog.models.length : 0;
+                const syncErr = res.syncStatus?.error;
+                if (syncErr) {
+                    this.showNotification(
+                        `已切换至 ${res.activeProvider?.name || payload.providerId}（在线拉取模型失败，当前显示 ${count} 个回退模型）`,
+                        'warning',
+                        4500
+                    );
+                } else {
+                    this.showNotification(
+                        `已保存并切换至 ${res.activeProvider?.name || payload.providerId}，模型选择器已更新（${count} 个模型）`,
+                        'success'
+                    );
+                }
+                closeModal();
+            } catch (error) {
+                console.error('保存服务商配置失败:', error);
+                setFeedback(`❌ ${error.message || '保存失败，请重试'}`, 'error');
+                saveBtn.disabled = false;
+                saveBtn.textContent = '保存';
             }
         });
 
@@ -628,17 +832,32 @@ class SettingsManager {
 
 
     /**
-     * 加载API密钥状态
+     * 加载 AI 服务商状态
      */
     loadApiKeyStatus() {
+        if (window.electronAPI && window.electronAPI.getLlmProviderConfig) {
+            window.electronAPI.getLlmProviderConfig()
+                .then((result) => {
+                    if (result && result.success && result.activeProvider) {
+                        this.applyProviderStatus(result.activeProvider);
+                    } else {
+                        this.updateApiKeyStatus(false);
+                    }
+                })
+                .catch((error) => {
+                    console.error('加载 AI 服务商状态失败:', error);
+                    this.updateApiKeyStatus(false);
+                });
+            return;
+        }
+
         if (window.electronAPI && window.electronAPI.loadApiKey) {
             window.electronAPI.loadApiKey()
                 .then(result => {
                     if (result.success) {
-                        const hasApiKey = result.apiKey && result.apiKey.length > 0;
-                        this.updateApiKeyStatus(hasApiKey);
+                        const hasApiKey = Boolean(result.isConfigured || (result.apiKey && result.apiKey.length > 0));
+                        this.updateApiKeyStatus(hasApiKey, result.providerName);
                     } else {
-                        console.error('加载API密钥失败:', result.error);
                         this.updateApiKeyStatus(false);
                     }
                 })
@@ -647,9 +866,27 @@ class SettingsManager {
                     this.updateApiKeyStatus(false);
                 });
         } else {
-            console.warn('API密钥加载功能不可用');
             this.updateApiKeyStatus(false);
         }
+    }
+
+    /**
+     * 按当前激活服务商刷新设置卡片状态、副标题与接口地址展示
+     * @param {Record<string, any>|null|undefined} provider
+     */
+    applyProviderStatus(provider) {
+        const subtitle = document.getElementById('api-provider-subtitle');
+        if (subtitle) {
+            subtitle.textContent = provider?.name
+                ? `当前服务商：${provider.name}`
+                : '配置大模型服务商或自定义接口';
+        }
+        const endpointInput = document.getElementById('api-endpoint-display');
+        if (endpointInput) {
+            endpointInput.value = provider?.baseUrl || '';
+            endpointInput.title = provider?.baseUrl || '尚未配置接口地址';
+        }
+        this.updateApiKeyStatus(Boolean(provider?.isConfigured), provider?.name || '');
     }
 
     /**
@@ -695,43 +932,6 @@ class SettingsManager {
      * 保存自动检查更新设置
      * @param {boolean} enabled - 是否启用
      */
-    /**
-     * 加载 SiliconFlow「模型思考」开关（与 `env.local` 中 `SILICONFLOW_ENABLE_THINKING` 及主进程 `callSiliconFlowAPI` 同源）
-     */
-    loadSiliconFlowEnableThinking() {
-        const el = document.getElementById('siliconflow-enable-thinking-toggle');
-        if (!el || !window.electronAPI || !window.electronAPI.getSettings) return;
-
-        window.electronAPI
-            .getSettings('siliconFlowEnableThinking')
-            .then((value) => {
-                el.checked = String(value || '').toLowerCase() === 'true';
-            })
-            .catch((error) => {
-                console.error('加载模型思考开关失败:', error);
-                el.checked = false;
-            });
-    }
-
-    /**
-     * 保存 SiliconFlow enable_thinking 偏好（写入 env.local，主进程请求体 `enable_thinking` 与此一致）
-     * @param {boolean} enabled - 是否启用思考链
-     */
-    saveSiliconFlowEnableThinking(enabled) {
-        if (!window.electronAPI || !window.electronAPI.saveSettings) return;
-
-        window.electronAPI
-            .saveSettings('siliconFlowEnableThinking', enabled ? 'true' : 'false')
-            .then(() => {
-                const message = enabled ? '已开启模型思考（enable_thinking）' : '已关闭模型思考，对话将更快';
-                this.showNotification(message, 'success');
-            })
-            .catch((error) => {
-                console.error('保存模型思考开关失败:', error);
-                this.showNotification('保存模型思考设置失败', 'error');
-            });
-    }
-
     saveAutoCheckUpdates(enabled) {
         if (!window.electronAPI || !window.electronAPI.saveSettings) return;
 
@@ -829,51 +1029,19 @@ class SettingsManager {
     }
 
     /**
-     * 为模态框加载当前存储的API密钥
+     * 为模态框加载多服务商配置列表
+     * @param {HTMLElement & { _populateProviders?: (cfg: any) => void }} modal
      */
     loadCurrentApiKeyForModal(modal) {
-        if (window.electronAPI && window.electronAPI.loadApiKey) {
-            const apiKeyInput = modal.querySelector('#api-key-input');
-            const visibilityToggle = modal.querySelector('#visibility-toggle');
-            if (!apiKeyInput) return;
-
-            window.electronAPI.loadApiKey()
-                .then(result => {
-                    if (result.success && result.apiKey) {
-                        // 填充当前存储的API密钥到输入框
-                        apiKeyInput.value = result.apiKey;
-
-                        // 默认保持密钥隐藏
-                        apiKeyInput.type = 'password';
-
-                        if (visibilityToggle) {
-                            this.updateVisibilityToggleIcon(visibilityToggle, 'eye-off');
-                            visibilityToggle.setAttribute('aria-label', '显示API密钥');
-                            visibilityToggle.setAttribute('title', '显示API密钥');
-                        }
-                    } else {
-                        // 没有存储的密钥，保持输入框为空
-                        apiKeyInput.value = '';
-                        apiKeyInput.type = 'password';
-
-                        if (visibilityToggle) {
-                            this.updateVisibilityToggleIcon(visibilityToggle, 'eye-off');
-                            visibilityToggle.setAttribute('aria-label', '显示API密钥');
-                            visibilityToggle.setAttribute('title', '显示API密钥');
-                        }
+        if (window.electronAPI && window.electronAPI.getLlmProviderConfig && typeof modal._populateProviders === 'function') {
+            window.electronAPI.getLlmProviderConfig()
+                .then((result) => {
+                    if (result && result.success) {
+                        modal._populateProviders(result);
                     }
                 })
-                .catch(error => {
-                    console.error('为模态框加载API密钥失败:', error);
-                    // 出错时保持输入框为空
-                    apiKeyInput.value = '';
-                    apiKeyInput.type = 'password';
-
-                    if (visibilityToggle) {
-                        this.updateVisibilityToggleIcon(visibilityToggle, 'eye-off');
-                        visibilityToggle.setAttribute('aria-label', '显示API密钥');
-                        visibilityToggle.setAttribute('title', '显示API密钥');
-                    }
+                .catch((error) => {
+                    console.error('为模态框加载多服务商配置失败:', error);
                 });
         }
     }
@@ -954,23 +1122,27 @@ class SettingsManager {
     }
 
     /**
-     * 更新API密钥状态显示
+     * 更新 AI 服务商配置状态显示
+     * @param {boolean} isConfigured
+     * @param {string} [providerName='']
      */
-    updateApiKeyStatus(hasApiKey) {
+    updateApiKeyStatus(isConfigured, providerName = '') {
         const statusContainer = document.getElementById('api-key-status');
         if (!statusContainer) return;
 
         const badge = statusContainer.querySelector('.status-badge');
         const text = statusContainer.querySelector('.status-text');
 
-        if (hasApiKey) {
+        if (isConfigured) {
             badge.className = 'status-badge status-set';
             badge.innerHTML = '<span class="status-dot"></span>已配置';
-            text.textContent = 'API密钥已配置，可以使用AI功能';
+            text.textContent = providerName
+                ? `${providerName} 已就绪，可以使用 AI 助手`
+                : 'AI 服务已配置，可以使用 AI 助手';
         } else {
             badge.className = 'status-badge status-unset';
             badge.innerHTML = '<span class="status-dot"></span>未配置';
-            text.textContent = '需要API密钥才能使用AI功能';
+            text.textContent = '配置服务商与密钥后即可使用 AI 助手';
         }
     }
 

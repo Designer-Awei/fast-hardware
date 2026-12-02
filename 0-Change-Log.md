@@ -2,6 +2,17 @@
 
 ## 📝 更新日志
 
+### 🎯 2026-12-02 补充（v0.2.9 迭代 · 多服务商 OpenAI SDK 架构与 Wokwi 级画布连线升级）
+
+- **统一多服务商接入与清理 SiliconFlow 残留（`scripts/llm/provider-presets.js` / `provider-store.js` / `llm-client.js` / `main.js` / `preload.js` / `package.json` / `test-cases/`）**：引入官方 `openai` Node SDK（`^7.66.0`），彻底移除历史 SiliconFlow 硬编码及废弃的 `model_config.json`（精简 `main.js` 约 1240 行旧代码）；内置 **10 个开箱即用预设**（默认**小米 MiMo**，另含 DeepSeek、通义千问 Qwen、智谱 GLM、月之暗面 Kimi、MiniMax、OpenRouter、OpenAI、Ollama 本地模型及**自定义 OpenAI 兼容服务商**），并同步迁移 `test-cases/` 4 个单 skill 真测脚本至统一多服务商客户端。
+- **业务层静默处理思考参数（`scripts/llm/llm-client.js` / `index.html` / `scripts/settings.js`）**：面向儿童工具定位，彻底移除设置页「模型思考」开关与思考强度配置；对小米 MiMo 自动静默传入 `thinking: { type: 'disabled' }`，并内置流式跨 chunk `<think>...</think>` 与 `reasoning_content` 剥离状态机。
+- **模型选择器自动更新与系统设置 UI 优化（`scripts/model-config.js` / `scripts/chat.js` / `scripts/settings.js` / `index.html` / `styles/main.css`）**：模型选择器精简为单一列表 + 顶部搜索框 + 「识图」角标，保存或切换服务商后自动拉取 `/models`、过滤非对话模型并广播更新；重构设置页「AI 模型服务」卡片为两行对称结构，与左侧「存储位置」按钮底边齐平，配置弹窗改用自定义圆角下拉 `.llm-custom-select` 替换原生 `<select>`。
+- **Wokwi 级画布正交分轨路由与视觉升级（`scripts/wire-router.js` / `scripts/canvas.js` / `scripts/main.js` / `scripts/project-tabs.js` / `index.html`）**：
+  - 新增独立代价感知正交分轨路由器 `scripts/wire-router.js`（元件安全区避障 + 10px 网格平行分轨 + 拐弯/重合/交叉组合代价 + 短线优先同心包络 + 引脚坐标精准回锚），完全兼容历史 `circuit_config.json` 格式并在项目加载、元件拖拽结束、旋转及连线增删时自动全局重排，实测复杂项目 `SEBT-主机`（9 元件 23 线）穿元件本体碰撞 `0` 处；
+  - 废弃旧版纯蓝线按连接数暴力增粗逻辑，改用统一精细线宽 + `arcTo` 流畅圆角 + 白色双层护边 + 端点焊点，配色严格对齐元件绘制页 5 类引脚类型（电源正红 `#e53935`、接地黑 `#212529`、数字/I2C 绿 `#2e9e45`、模拟黄 `#d99b00`、特殊紫 `#7c3aed`，相邻允许同色）；
+  - 新增**选中聚焦高亮淡化、标题栏连线状态胶囊、顺线朝向引脚大胶囊与元件防重叠规则（`index.html` / `styles/main.css` / `scripts/canvas.js`）**：保持元件原外置居中引脚名不变；鼠标悬停连线仅微加粗当前走线而不屏蔽其他连线（消除划过密集走线时的闪烁晃眼），**仅点击选中连线或元件后**才顶层高亮目标走线并将无关连线柔和淡化至 `0.16` 不透明度，且**已存在选定屏蔽态时，悬停在其他被屏蔽连线上不再解除屏蔽或抢占顶栏与引脚大胶囊**；悬停或选中有效连线时，画布顶部标题栏单行显示连线状态胶囊（超长元件名省略号截断不换行），两端引脚即时切换为顶层语义色大胶囊（水平引出 0°、竖向引出逆时针 90° 对齐走线）；同步引入元件世界包围盒防重叠机制（含 `12px` 外突引脚安全净距），支持拖拽实时贴边滑动与红虚线碰壁反馈、新元件拖放自动寻找附近空位及旋转防重叠微调/拦截。
+- **启动链精简（`dev-runner-no-reload.js` / `main.js`）**：开发启动器直接拉起本地 `electron.exe` 并增加 Windows 窗口防 `SW_HIDE` 兜底显示。
+
 ### 🎉 v0.2.9 (2026-06-27) — 聊天 @ Skill 与 Agent 编排
 
 - **聊天 @ Skill 点名（`scripts/chat.js` / `index.html` / `styles/main.css` / `main.js` / `scripts/agent/skills-agent-loop.js` / `scripts/agent/skills-agent-shared.js`）**：输入框输入 `@` 弹出 Skill 浮窗（短标题 + 一句简介 + `@skill_name`）；选中后插入**不可编辑芯片**（浅蓝高亮、`contenteditable` 输入区），`←`/`→` 整块跳过、`Backspace`/`Delete` 整颗删除；发送时仍序列化为 `@scheme_design_skill` 等纯文本。消息含合法 `@skill` 时**强制**走 `runSkillsAgentLoop`。

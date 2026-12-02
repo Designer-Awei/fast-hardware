@@ -21,7 +21,7 @@ metadata:
 
 ## 与 reference/summarize 的关系
 
-`reference/summarize/SKILL.md` 为 **summarize CLI**；本产品不引入该 CLI，语义相近，实现为 **SiliconFlow 聊天模型**。
+`reference/summarize/SKILL.md` 为 **summarize CLI**；本产品不引入该 CLI，语义相近，实现为 **统一多服务商 LLM 聊天模型**。
 
 ## 引擎
 

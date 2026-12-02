@@ -53,6 +53,19 @@ const { executeSkillInMain } = require('./scripts/skills/main-skill-executor');
 const { runSkillsAgentLoop } = require('./scripts/agent/skills-agent-loop');
 const { clearAbort, requestAbort } = require('./scripts/agent/skills-agent-loop-abort');
 const { executeProjectWorkspaceToolCall } = require('./scripts/agent/project-workspace-tools');
+const {
+  getProviderPresetById,
+  buildNormalizedModelCatalog,
+  parseManualModelIds,
+  normalizeBaseUrl
+} = require('./scripts/llm/provider-presets');
+const { createProviderStore } = require('./scripts/llm/provider-store');
+const {
+  listProviderModels,
+  chatCompletion,
+  chatCompletionStream,
+  testProviderConnection
+} = require('./scripts/llm/llm-client');
 
 setupSkillsEngineBridge();
 
@@ -69,6 +82,7 @@ const STARTUP_DEBUG_ENABLED = process.argv.includes('--enable-startup-debug') ||
   process.env.STARTUP_DEBUG === '1';
 const UPDATE_STATUS_CHANNEL = 'update-status';
 const SUPABASE_MARKETPLACE_CHANGED_CHANNEL = 'supabase-marketplace-changed';
+const LLM_MODELS_UPDATED_CHANNEL = 'llm-models-updated';
 const MODEL_SYNC_TIMEOUT_MS = 5000;
 const SUPABASE_AUTH_CALLBACK_CHANNEL = 'supabase-auth-callback';
 const SUPABASE_OAUTH_LOOPBACK_HOST = '127.0.0.1';
@@ -487,8 +501,50 @@ let modelSyncState = {
   lastAttemptAt: null,
   error: null,
   modelCount: 0,
-  hasApiKey: false
+  hasApiKey: false,
+  isConfigured: false,
+  providerId: 'mimo',
+  providerName: '小米 MiMo',
+  baseUrl: 'https://api.xiaomimimo.com/v1'
 };
+
+/** @type {ReturnType<typeof createProviderStore> | null} */
+let llmProviderStoreInstance = null;
+
+/**
+ * 惰性获取多服务商配置存储（统一落盘到 userData，默认服务商为小米 MiMo）。
+ * @returns {ReturnType<typeof createProviderStore>}
+ */
+function getLlmProviderStore() {
+  if (!llmProviderStoreInstance) {
+    const configFilePath = path.join(app.getPath('userData'), 'llm-providers.json');
+    const modelCacheFilePath = app.isPackaged
+      ? path.join(app.getPath('userData'), 'llm-models-cache.json')
+      : path.join(app.getPath('temp'), 'fast-hardware-dev', 'llm-models-cache.json');
+    llmProviderStoreInstance = createProviderStore({
+      configFilePath,
+      modelCacheFilePath
+    });
+  }
+  return llmProviderStoreInstance;
+}
+
+/**
+ * 向所有活跃窗口广播服务商/模型列表变更事件，驱动模型选择器自动更新。
+ * @param {Record<string, unknown>} payload
+ */
+function broadcastLlmModelsUpdated(payload) {
+  const safePayload = payload && typeof payload === 'object' ? payload : {};
+  for (const win of BrowserWindow.getAllWindows()) {
+    try {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(LLM_MODELS_UPDATED_CHANNEL, safePayload);
+      }
+    } catch {
+      /* 忽略窗口已销毁 */
+    }
+  }
+}
 
 /**
  * 获取 env.local 路径
@@ -508,9 +564,6 @@ function getSettingsKeyMap() {
   return {
     storagePath: 'PROJECT_STORAGE_PATH=',
     componentLibPath: 'COMPONENT_LIB_PATH=',
-    apiKey: 'SILICONFLOW_API_KEY=',
-    /** SiliconFlow Chat Completions：与 `resolveSiliconFlowEnableThinking` / 设置页「模型思考」一致 */
-    siliconFlowEnableThinking: 'SILICONFLOW_ENABLE_THINKING=',
     autoCheckUpdates: 'AUTO_CHECK_UPDATES='
   };
 }
@@ -568,911 +621,6 @@ async function readSettingValue(key) {
 }
 
 /**
- * 从 env.local 解析 SiliconFlow「模型思考」开关（`SILICONFLOW_ENABLE_THINKING`），与设置页「模型思考」一致。
- * 缺省为 false；接受 true/false、1/0、yes/no（大小写不敏感）。
- * @returns {Promise<boolean>}
- */
-async function resolveSiliconFlowEnableThinking() {
-  const raw = await readSettingValue('siliconFlowEnableThinking');
-  if (raw === undefined || raw === null) {
-    return false;
-  }
-  const s = String(raw).trim().toLowerCase();
-  if (s === 'true' || s === '1' || s === 'yes') {
-    return true;
-  }
-  return false;
-}
-
-/**
- * 将当前「模型思考」偏好写入 `process.env.SILICONFLOW_ENABLE_THINKING`，便于子进程/日志与其它读取 env 的逻辑一致。
- * @param {boolean} enabled
- * @returns {void}
- */
-function applySiliconFlowEnableThinkingToProcessEnv(enabled) {
-  process.env.SILICONFLOW_ENABLE_THINKING = enabled ? 'true' : 'false';
-}
-
-/**
- * 获取模型增强配置文件候选路径
- * @returns {string[]} 模型增强配置文件路径列表
- */
-function getModelConfigCandidatePaths() {
-  const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-  return isDev
-    ? [path.join(__dirname, 'model_config.json')]
-    : Array.from(new Set([
-        path.join(path.dirname(app.getPath('exe')), 'model_config.json'),
-        path.join(process.resourcesPath, 'model_config.json'),
-        path.join(__dirname, 'model_config.json')
-      ]));
-}
-
-/**
- * 获取模型缓存文件路径
- * @returns {string} 模型缓存文件路径
- */
-function getModelCachePath() {
-  if (app.isPackaged) {
-    return path.join(app.getPath('userData'), 'remoteModelsCache.json');
-  }
-
-  return path.join(app.getPath('temp'), 'fast-hardware-dev', 'remoteModelsCache.json');
-}
-
-/**
- * 获取内置模型增强配置
- * @returns {object} 内置模型增强配置
- */
-function getDefaultModelEnhancementConfig() {
-  return {
-    version: '2.0.0',
-    defaults: {
-      chat: 'Qwen/Qwen3.5-27B',
-      thinking: 'Qwen/Qwen3-8B',
-      visual: 'Qwen/Qwen3.5-27B'
-    },
-    filters: {
-      allowedTypes: ['chat', 'thinking', 'visual'],
-      allowedProviders: ['Kimi', 'Hunyuan', 'DeepSeek', 'GLM', 'Qwen', 'MiniMax'],
-      excludeIds: [],
-      excludeNamePatterns: [
-        'embedding',
-        'reranker',
-        'text-to-image',
-        'image-to-image',
-        'speech-to-text',
-        'text-to-video',
-        'tts',
-        'asr'
-      ],
-      preferFree: false,
-      maxCostLevel: 'high'
-    },
-    overrides: {
-      'Qwen/Qwen3.5-27B': {
-        displayName: 'Qwen3.5-27B',
-        appType: 'chat',
-        capabilities: ['text', 'image', 'code', 'long_context'],
-        description: '默认对话模型（支持多模态）',
-        priority: 100,
-        costLevel: 'medium',
-        pricing: {
-          inputPerMillion: null,
-          outputPerMillion: null,
-          currency: 'CNY'
-        }
-      },
-      'THUDM/GLM-4-9B-0414': {
-        displayName: 'GLM-4-9B',
-        appType: 'chat',
-        capabilities: ['text', 'code'],
-        description: '备选小尺寸对话模型',
-        priority: 72,
-        costLevel: 'low',
-        pricing: {
-          inputPerMillion: null,
-          outputPerMillion: null,
-          currency: 'CNY'
-        }
-      },
-      'Qwen/Qwen3-8B': {
-        displayName: 'Qwen3-8B',
-        appType: 'thinking',
-        capabilities: ['text', 'code', 'thinking'],
-        description: '默认思考模型',
-        priority: 96,
-        costLevel: 'low',
-        pricing: {
-          inputPerMillion: null,
-          outputPerMillion: null,
-          currency: 'CNY'
-        }
-      },
-      'THUDM/GLM-4.1V-9B-Thinking': {
-        displayName: 'GLM-4.1V',
-        appType: 'visual',
-        capabilities: ['text', 'image', 'code', 'thinking'],
-        description: '视觉思考模型',
-        priority: 92,
-        costLevel: 'medium',
-        pricing: {
-          inputPerMillion: null,
-          outputPerMillion: null,
-          currency: 'CNY'
-        }
-      },
-      'Qwen/Qwen2.5-VL-32B-Instruct': {
-        displayName: 'Qwen2.5-VL-32B',
-        appType: 'visual',
-        capabilities: ['text', 'image', 'long_context'],
-        description: '默认视觉模型',
-        priority: 90,
-        costLevel: 'high',
-        pricing: {
-          inputPerMillion: null,
-          outputPerMillion: null,
-          currency: 'CNY'
-        }
-      },
-      'Qwen/Qwen3-VL-30B-A3B-Instruct': {
-        displayName: 'Qwen3-VL-30B',
-        appType: 'visual',
-        capabilities: ['text', 'image', 'long_context'],
-        description: 'Qwen3 视觉长文本模型',
-        priority: 84,
-        costLevel: 'high',
-        pricing: {
-          inputPerMillion: null,
-          outputPerMillion: null,
-          currency: 'CNY'
-        }
-      }
-    }
-  };
-}
-
-/**
- * 将旧版静态模型配置转换为增强配置结构
- * @param {object} legacyConfig - 旧版模型配置
- * @returns {object} 转换后的增强配置
- */
-function convertLegacyModelConfig(legacyConfig) {
-  const baseConfig = getDefaultModelEnhancementConfig();
-  if (!Array.isArray(legacyConfig?.models)) {
-    return baseConfig;
-  }
-
-  const overrides = { ...baseConfig.overrides };
-  const defaults = { ...baseConfig.defaults };
-
-  legacyConfig.models.forEach((model) => {
-    if (!model?.name) {
-      return;
-    }
-
-    const appType = model.appType || model.type || 'chat';
-    overrides[model.name] = {
-      displayName: model.displayName,
-      appType,
-      capabilities: Array.isArray(model.capabilities) ? model.capabilities : undefined,
-      description: model.description,
-      priority: model.priority,
-      costLevel: model.costLevel,
-      pricing: model.pricing,
-      enabled: model.enabled !== false
-    };
-
-    if (!defaults[appType]) {
-      defaults[appType] = model.name;
-    }
-  });
-
-  return {
-    version: legacyConfig.version || baseConfig.version,
-    defaults,
-    filters: { ...baseConfig.filters },
-    overrides
-  };
-}
-
-/**
- * 规范化模型增强配置
- * @param {object} rawConfig - 原始模型增强配置
- * @returns {object} 规范化后的模型增强配置
- */
-function normalizeModelEnhancementConfig(rawConfig) {
-  if (Array.isArray(rawConfig?.models)) {
-    return convertLegacyModelConfig(rawConfig);
-  }
-
-  const defaultConfig = getDefaultModelEnhancementConfig();
-  return {
-    version: rawConfig?.version || defaultConfig.version,
-    defaults: {
-      ...defaultConfig.defaults,
-      ...(rawConfig?.defaults || {})
-    },
-    filters: {
-      ...defaultConfig.filters,
-      ...(rawConfig?.filters || {})
-    },
-    overrides: {
-      ...defaultConfig.overrides,
-      ...(rawConfig?.overrides || {})
-    }
-  };
-}
-
-/**
- * 加载本地模型增强配置
- * @returns {Promise<object>} 模型增强配置
- */
-async function loadModelEnhancementConfig() {
-  const candidatePaths = getModelConfigCandidatePaths();
-  let lastError = null;
-
-  for (const configPath of candidatePaths) {
-    try {
-      const configContent = await fs.readFile(configPath, 'utf8');
-      const config = JSON.parse(configContent);
-      console.log('✅ 模型增强配置加载成功:', configPath);
-      return normalizeModelEnhancementConfig(config);
-    } catch (error) {
-      lastError = error;
-      console.warn('⚠️ 模型增强配置读取失败，继续尝试下一个路径:', {
-        configPath,
-        message: error.message
-      });
-    }
-  }
-
-  if (lastError) {
-    console.error('❌ 加载模型增强配置失败，使用内置默认配置:', lastError.message);
-  }
-  return getDefaultModelEnhancementConfig();
-}
-
-/**
- * 读取 SiliconFlow API Key
- * @returns {Promise<string|null>} API Key
- */
-async function readSiliconFlowApiKey() {
-  const apiKey = await readSettingValue('apiKey');
-  return apiKey || null;
-}
-
-/**
- * 发起 SiliconFlow JSON 请求
- * @param {object} options - 请求配置
- * @param {string} options.method - HTTP 方法
- * @param {string} options.path - 请求路径
- * @param {string|null} options.apiKey - API Key
- * @param {object|null} [options.body=null] - 请求体
- * @returns {Promise<any>} 解析后的响应 JSON
- */
-async function requestSiliconFlowJson({ method, path: requestPath, apiKey, body = null }) {
-  return new Promise((resolve, reject) => {
-    const payload = body ? JSON.stringify(body) : null;
-    const headers = {
-      'Content-Type': 'application/json'
-    };
-
-    if (apiKey) {
-      headers.Authorization = `Bearer ${apiKey}`;
-    }
-
-    if (payload) {
-      headers['Content-Length'] = Buffer.byteLength(payload);
-    }
-
-    const req = https.request({
-      hostname: 'api.siliconflow.cn',
-      port: 443,
-      path: requestPath,
-      method,
-      headers
-    }, (res) => {
-      let responseBody = '';
-
-      res.on('data', (chunk) => {
-        responseBody += chunk;
-      });
-
-      res.on('end', () => {
-        try {
-          const parsed = responseBody ? JSON.parse(responseBody) : {};
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-            resolve(parsed);
-            return;
-          }
-
-          reject(new Error(parsed?.error?.message || `请求失败: ${res.statusCode}`));
-        } catch (error) {
-          reject(new Error(`响应解析失败: ${error.message}`));
-        }
-      });
-    });
-
-    req.setTimeout(MODEL_SYNC_TIMEOUT_MS, () => {
-      req.destroy(new Error(`请求超时 (${MODEL_SYNC_TIMEOUT_MS}ms)`));
-    });
-
-    req.on('error', (error) => {
-      reject(error);
-    });
-
-    if (payload) {
-      req.write(payload);
-    }
-
-    req.end();
-  });
-}
-
-/**
- * 获取 SiliconFlow 在线模型列表
- * @param {string} apiKey - API Key
- * @returns {Promise<Array<object>>} 在线模型列表
- */
-async function fetchRemoteModelCatalog(apiKey) {
-  const response = await requestSiliconFlowJson({
-    method: 'GET',
-    path: '/v1/models',
-    apiKey
-  });
-
-  if (!Array.isArray(response?.data)) {
-    throw new Error('模型列表响应格式无效');
-  }
-
-  return response.data;
-}
-
-/**
- * 获取公开页面文本内容
- * @param {object} options - 请求配置
- * @param {string} options.hostname - 域名
- * @param {string} options.path - 路径
- * @returns {Promise<string>} 页面文本
- */
-async function fetchPublicPageText({ hostname, path: requestPath }) {
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname,
-      port: 443,
-      path: requestPath,
-      method: 'GET',
-      headers: {
-        'User-Agent': 'Fast-Hardware/0.2.9'
-      }
-    }, (res) => {
-      let responseBody = '';
-
-      res.on('data', (chunk) => {
-        responseBody += chunk;
-      });
-
-      res.on('end', () => {
-        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-          resolve(responseBody);
-          return;
-        }
-
-        reject(new Error(`页面请求失败: ${res.statusCode}`));
-      });
-    });
-
-    req.setTimeout(MODEL_SYNC_TIMEOUT_MS, () => {
-      req.destroy(new Error(`页面请求超时 (${MODEL_SYNC_TIMEOUT_MS}ms)`));
-    });
-
-    req.on('error', (error) => {
-      reject(error);
-    });
-
-    req.end();
-  });
-}
-
-/**
- * 转义正则字符串
- * @param {string} value - 原始字符串
- * @returns {string} 转义后的字符串
- */
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * 解码常见 HTML 实体
- * @param {string} html - HTML 文本
- * @returns {string} 解码后的文本
- */
-function decodeHtmlEntities(html) {
-  return html
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, '\'')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>');
-}
-
-/**
- * 将 HTML 转换为便于解析的纯文本
- * @param {string} html - 原始 HTML
- * @returns {string} 纯文本
- */
-function convertHtmlToPlainText(html) {
-  return decodeHtmlEntities(
-    html
-      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<\/(p|div|section|article|li|tr|h1|h2|h3|h4|h5|h6)>/gi, '\n')
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<[^>]+>/g, ' ')
-  )
-    .replace(/\r/g, ' ')
-    .replace(/\t/g, ' ')
-    .replace(/\u00a0/g, ' ')
-    .replace(/[ ]{2,}/g, ' ')
-    .replace(/\n{2,}/g, '\n')
-    .trim();
-}
-
-/**
- * 获取模型名称的价格匹配候选
- * @param {string} modelName - 模型名称
- * @returns {string[]} 匹配候选
- */
-function buildPricingNameCandidates(modelName) {
-  const withoutTierPrefix = modelName.replace(/^(Pro|LoRA)\//i, '');
-  const shortName = withoutTierPrefix.split('/').pop() || withoutTierPrefix;
-  return Array.from(new Set([
-    modelName,
-    withoutTierPrefix,
-    shortName
-  ].filter(Boolean)));
-}
-
-/**
- * 从文本中提取指定模型的官方价格
- * @param {string} plainText - 价格页纯文本
- * @param {string} modelName - 模型名称
- * @returns {{inputPerMillion: number, outputPerMillion: number, currency: string, source: string}|null} 官方价格
- */
-function extractOfficialPricingForModel(plainText, modelName) {
-  const candidates = buildPricingNameCandidates(modelName);
-  for (const candidate of candidates) {
-    const pattern = new RegExp(
-      `${escapeRegExp(candidate)}\\s+[0-9]{1,4}K[\\s\\S]{0,120}?\\$\\s*([0-9.]+)\\s*[\\s\\S]{0,40}?\\$\\s*([0-9.]+)`,
-      'i'
-    );
-    const match = plainText.match(pattern);
-    if (match) {
-      return {
-        inputPerMillion: Number(match[1]),
-        outputPerMillion: Number(match[2]),
-        currency: 'USD',
-        source: 'official-pricing-page'
-      };
-    }
-  }
-
-  return null;
-}
-
-/**
- * 从官网价格页提取模型价格映射
- * @param {Array<object>} rawModels - 原始模型列表
- * @returns {Promise<Map<string, {inputPerMillion: number, outputPerMillion: number, currency: string, source: string}>>} 价格映射
- */
-async function fetchOfficialPricingMap(rawModels) {
-  const pricingPageHtml = await fetchPublicPageText({
-    hostname: 'www.siliconflow.com',
-    path: '/pricing'
-  });
-  const pricingPageText = convertHtmlToPlainText(pricingPageHtml);
-  const pricingMap = new Map();
-
-  rawModels.forEach((rawModel) => {
-    const modelName = rawModel?.id;
-    if (!modelName || pricingMap.has(modelName)) {
-      return;
-    }
-
-    const officialPricing = extractOfficialPricingForModel(pricingPageText, modelName);
-    if (officialPricing) {
-      pricingMap.set(modelName, officialPricing);
-    }
-  });
-
-  return pricingMap;
-}
-
-/**
- * 推断模型显示名称（与 SiliconFlow `id` 对齐：保留 MoE 等后缀如 -A3B/-A17B，避免与同名稠密模型混淆）
- * @param {string} modelName - 原始模型名称
- * @returns {string} 显示名称
- */
-function deriveDisplayName(modelName) {
-  const rawName = modelName.split('/').pop() || modelName;
-  return rawName
-    .replace(/-Instruct$/i, '')
-    .replace(/-Chat$/i, '')
-    .replace(/-\d{4,8}$/i, '');
-}
-
-/**
- * 推断模型所属服务商分组
- * @param {string} modelName - 模型名称
- * @param {string} displayName - 显示名称
- * @returns {string} 服务商分组名称
- */
-function deriveProviderGroup(modelName, displayName) {
-  const sourceText = `${modelName} ${displayName}`.toLowerCase();
-  const providerAliases = [
-    ['GLM', /(glm|zai-org|thudm)/i],
-    ['Qwen', /qwen/i],
-    ['DeepSeek', /deepseek/i],
-    ['Kimi', /(kimi|moonshot)/i],
-    ['MiniMax', /minimax/i],
-    ['Hunyuan', /hunyuan/i],
-    ['ERNIE', /(ernie|baidu)/i],
-    ['GPT', /(gpt|openai)/i],
-    ['Ling', /ling-/i]
-  ];
-
-  for (const [providerName, pattern] of providerAliases) {
-    if (pattern.test(sourceText)) {
-      return providerName;
-    }
-  }
-
-  const normalizedName = modelName.replace(/^(Pro|LoRA)\//i, '');
-  const rawProvider = normalizedName.includes('/') ? normalizedName.split('/')[0] : normalizedName;
-  return rawProvider || 'Other';
-}
-
-/**
- * 推断项目业务模型类型
- * @param {string} modelName - 模型名称
- * @param {object} override - 覆盖配置
- * @returns {string} 项目业务模型类型
- */
-function inferAppType(modelName, override = {}) {
-  if (override.appType || override.type) {
-    return override.appType || override.type;
-  }
-
-  const normalizedName = modelName.toLowerCase();
-  if (/(vl|vision|vlm|glm-4\.1v|qvq|image)/.test(normalizedName)) {
-    return 'visual';
-  }
-
-  if (/(thinking|reason|reasoning|deepseek-r1|qwq|o1|o3)/.test(normalizedName)) {
-    return 'thinking';
-  }
-
-  return 'chat';
-}
-
-/**
- * 推断模型能力标签
- * @param {string} appType - 项目业务模型类型
- * @param {object} override - 覆盖配置
- * @returns {string[]} 能力标签
- */
-function inferCapabilities(appType, override = {}) {
-  if (Array.isArray(override.capabilities) && override.capabilities.length > 0) {
-    return override.capabilities;
-  }
-
-  if (appType === 'visual') {
-    return ['text', 'image'];
-  }
-
-  if (appType === 'thinking') {
-    return ['text', 'code', 'thinking'];
-  }
-
-  return ['text', 'code'];
-}
-
-/**
- * 将成本等级转换为排序权重
- * @param {string} costLevel - 成本等级
- * @returns {number} 排序权重
- */
-function getCostLevelWeight(costLevel) {
-  const weights = {
-    free: 0,
-    low: 1,
-    medium: 2,
-    high: 3,
-    unknown: 4
-  };
-  return weights[costLevel] ?? weights.unknown;
-}
-
-/**
- * 判断模型成本是否超出允许范围
- * @param {string} costLevel - 模型成本等级
- * @param {string} maxCostLevel - 最大允许成本等级
- * @returns {boolean} 是否超出范围
- */
-function isCostLevelExcluded(costLevel, maxCostLevel) {
-  if (!maxCostLevel || maxCostLevel === 'unknown' || costLevel === 'unknown') {
-    return false;
-  }
-
-  return getCostLevelWeight(costLevel) > getCostLevelWeight(maxCostLevel);
-}
-
-/**
- * 根据价格推导成本等级
- * @param {{inputPerMillion?: number, outputPerMillion?: number}|null} pricing - 价格信息
- * @returns {string} 成本等级
- */
-function deriveCostLevelFromPricing(pricing) {
-  if (!pricing || !Number.isFinite(pricing.inputPerMillion) || !Number.isFinite(pricing.outputPerMillion)) {
-    return 'unknown';
-  }
-
-  const peakPrice = Math.max(pricing.inputPerMillion, pricing.outputPerMillion);
-  if (peakPrice === 0) {
-    return 'free';
-  }
-
-  if (peakPrice <= 0.2) {
-    return 'low';
-  }
-
-  if (peakPrice <= 1) {
-    return 'medium';
-  }
-
-  return 'high';
-}
-
-/**
- * 获取模型排序用价格
- * @param {{inputPerMillion?: number, outputPerMillion?: number}|null} pricing - 价格信息
- * @returns {number} 排序价格
- */
-function getPricingSortValue(pricing) {
-  if (!pricing || !Number.isFinite(pricing.inputPerMillion) || !Number.isFinite(pricing.outputPerMillion)) {
-    return Number.POSITIVE_INFINITY;
-  }
-
-  return pricing.inputPerMillion + pricing.outputPerMillion;
-}
-
-/**
- * 判断模型名是否命中过滤规则
- * @param {string} modelName - 模型名称
- * @param {string[]} patterns - 过滤模式
- * @returns {boolean} 是否命中
- */
-function matchesExcludePatterns(modelName, patterns = []) {
-  const normalizedName = modelName.toLowerCase();
-  return patterns.some((pattern) => normalizedName.includes(String(pattern).toLowerCase()));
-}
-
-/**
- * 从增强配置生成内置模型列表
- * @param {object} enhancementConfig - 模型增强配置
- * @returns {Array<object>} 内置模型列表
- */
-function buildBuiltinRawModels(enhancementConfig) {
-  return Object.keys(enhancementConfig.overrides || {}).map((name) => ({
-    id: name,
-    object: 'model',
-    owned_by: name.split('/')[0] || '',
-    created: 0
-  }));
-}
-
-/**
- * 生成推荐描述
- * @param {string} appType - 业务模型类型
- * @param {object} override - 覆盖配置
- * @returns {string} 模型描述
- */
-function getModelDescription(appType, override = {}) {
-  if (override.description) {
-    return override.description;
-  }
-
-  if (appType === 'visual') {
-    return '适合图片理解与多模态问答';
-  }
-
-  if (appType === 'thinking') {
-    return '适合复杂推理与方案分析';
-  }
-
-  return '适合日常对话与代码辅助';
-}
-
-/**
- * 确保默认模型存在于当前候选列表中
- * @param {string} preferredName - 首选模型名
- * @param {Array<object>} models - 候选模型列表
- * @param {string} appType - 业务模型类型
- * @returns {string|null} 可用默认模型名
- */
-function resolveDefaultModelName(preferredName, models, appType) {
-  if (preferredName && models.some((model) => model.name === preferredName)) {
-    return preferredName;
-  }
-
-  const fallbackModel = models.find((model) => model.appType === appType) || models[0];
-  return fallbackModel ? fallbackModel.name : null;
-}
-
-/**
- * 将远程模型列表解析为前端可直接使用的模型配置
- * @param {Array<object>} rawModels - 远程原始模型列表
- * @param {object} enhancementConfig - 模型增强配置
- * @param {string} source - 数据来源
- * @param {string|null} fetchedAt - 拉取时间
- * @param {Map<string, {inputPerMillion: number, outputPerMillion: number, currency: string, source: string}>} [officialPricingMap] - 官网价格映射
- * @returns {object} 解析后的模型配置
- */
-function buildResolvedModelConfig(rawModels, enhancementConfig, source, fetchedAt, officialPricingMap = new Map()) {
-  const filters = enhancementConfig.filters || {};
-  const allowedTypes = Array.isArray(filters.allowedTypes) ? filters.allowedTypes : ['chat', 'thinking', 'visual'];
-  const allowedProviders = Array.isArray(filters.allowedProviders) && filters.allowedProviders.length > 0
-    ? filters.allowedProviders
-    : ['Kimi', 'Hunyuan', 'DeepSeek', 'GLM', 'Qwen', 'MiniMax'];
-  const excludeIds = Array.isArray(filters.excludeIds) ? filters.excludeIds : [];
-  const excludeNamePatterns = Array.isArray(filters.excludeNamePatterns) ? filters.excludeNamePatterns : [];
-  const preferFree = filters.preferFree === true;
-  const maxCostLevel = filters.maxCostLevel || 'high';
-  const overrides = enhancementConfig.overrides || {};
-  const uniqueModels = new Map();
-
-  rawModels.forEach((rawModel) => {
-    const modelName = rawModel?.id;
-    if (!modelName || uniqueModels.has(modelName)) {
-      return;
-    }
-
-    const override = overrides[modelName] || {};
-    const appType = inferAppType(modelName, override);
-    if (!allowedTypes.includes(appType)) {
-      return;
-    }
-
-    if (excludeIds.includes(modelName) || matchesExcludePatterns(modelName, excludeNamePatterns)) {
-      return;
-    }
-
-    const officialPricing = officialPricingMap.get(modelName) || null;
-    const resolvedPricing = officialPricing || override.pricing || null;
-    const costLevel = override.costLevel || deriveCostLevelFromPricing(resolvedPricing);
-    if (isCostLevelExcluded(costLevel, maxCostLevel)) {
-      return;
-    }
-
-    const capabilityFit = appType === 'visual' ? 3 : appType === 'thinking' ? 2 : 1;
-    const priority = Number.isFinite(override.priority) ? override.priority : (appType === 'chat' ? 80 : appType === 'thinking' ? 78 : 76);
-    const costPenalty = getCostLevelWeight(costLevel);
-    const freeBonus = preferFree && costLevel === 'free' ? 40 : 0;
-    const score = capabilityFit * 50 + priority * 30 - costPenalty * 20 + freeBonus;
-    const displayName = override.displayName || deriveDisplayName(modelName);
-    const providerGroup = override.providerGroup || deriveProviderGroup(modelName, displayName);
-    if (!allowedProviders.includes(providerGroup)) {
-      return;
-    }
-    const model = {
-      id: override.id || modelName,
-      name: modelName,
-      displayName,
-      providerType: rawModel.type || 'text',
-      providerSubType: rawModel.sub_type || 'chat',
-      providerGroup,
-      appType,
-      type: appType,
-      capabilities: inferCapabilities(appType, override),
-      description: getModelDescription(appType, override),
-      enabled: override.enabled !== false,
-      costLevel,
-      priority,
-      pricing: resolvedPricing,
-      hasKnownPricing: Number.isFinite(resolvedPricing?.inputPerMillion) && Number.isFinite(resolvedPricing?.outputPerMillion),
-      pricingSortValue: getPricingSortValue(resolvedPricing),
-      status: 'available',
-      source,
-      score,
-      ownedBy: rawModel.owned_by || '',
-      created: rawModel.created || 0
-    };
-
-    uniqueModels.set(modelName, model);
-  });
-
-  const models = Array.from(uniqueModels.values())
-    .filter((model) => model.enabled)
-    .sort((a, b) => {
-      if (a.appType !== b.appType) {
-        return a.appType.localeCompare(b.appType);
-      }
-
-      if (a.providerGroup !== b.providerGroup) {
-        return a.providerGroup.localeCompare(b.providerGroup, 'en', { sensitivity: 'base' });
-      }
-
-      if (a.hasKnownPricing !== b.hasKnownPricing) {
-        return a.hasKnownPricing ? -1 : 1;
-      }
-
-      if (a.hasKnownPricing && a.pricingSortValue !== b.pricingSortValue) {
-        return a.pricingSortValue - b.pricingSortValue;
-      }
-
-      if (a.score !== b.score) {
-        return b.score - a.score;
-      }
-
-      return a.displayName.localeCompare(b.displayName, 'en', { sensitivity: 'base' });
-    });
-
-  const defaults = {
-    chat: resolveDefaultModelName(enhancementConfig.defaults?.chat, models, 'chat'),
-    thinking: resolveDefaultModelName(enhancementConfig.defaults?.thinking, models, 'thinking'),
-    visual: resolveDefaultModelName(enhancementConfig.defaults?.visual, models, 'visual')
-  };
-
-  return {
-    version: enhancementConfig.version || '2.0.0',
-    fetchedAt,
-    source,
-    defaults,
-    filters,
-    models
-  };
-}
-
-/**
- * 写入远程模型缓存
- * @param {Array<object>} rawModels - 原始模型列表
- * @param {string} fetchedAt - 拉取时间
- */
-async function writeRemoteModelCache(rawModels, fetchedAt) {
-  const cachePath = getModelCachePath();
-  await fs.mkdir(path.dirname(cachePath), { recursive: true });
-  await fs.writeFile(cachePath, JSON.stringify({
-    version: '1.0.0',
-    fetchedAt,
-    rawModels
-  }, null, 2), 'utf8');
-}
-
-/**
- * 读取远程模型缓存
- * @returns {Promise<{fetchedAt: string|null, rawModels: Array<object>}|null>} 缓存内容
- */
-async function readRemoteModelCache() {
-  try {
-    const cacheContent = await fs.readFile(getModelCachePath(), 'utf8');
-    const cache = JSON.parse(cacheContent);
-    if (!Array.isArray(cache?.rawModels)) {
-      return null;
-    }
-
-    return {
-      fetchedAt: cache.fetchedAt || null,
-      rawModels: cache.rawModels
-    };
-  } catch (error) {
-    return null;
-  }
-}
-
-/**
  * 更新模型同步状态
  * @param {Partial<typeof modelSyncState>} patch - 状态补丁
  */
@@ -1484,36 +632,85 @@ function updateModelSyncState(patch) {
 }
 
 /**
- * 解析模型目录，优先在线拉取，失败时回退缓存和内置配置
+ * 解析当前激活服务商的模型目录：优先在线拉取 `/models`，失败时按序回退缓存、手动模型或服务商内置推荐列表。
  * @param {object} [options={}] - 解析选项
  * @param {boolean} [options.forceRefresh=false] - 是否强制刷新在线数据
  * @returns {Promise<object>} 解析后的模型配置
  */
 async function resolveModelCatalog(options = {}) {
   const { forceRefresh = false } = options;
-  const enhancementConfig = await loadModelEnhancementConfig();
+  const store = getLlmProviderStore();
+  const activeProvider = await store.getActiveProvider();
   const attemptAt = new Date().toISOString();
+
   updateModelSyncState({
     lastAttemptAt: attemptAt,
-    error: null
+    error: null,
+    providerId: activeProvider.id,
+    providerName: activeProvider.name,
+    baseUrl: activeProvider.baseUrl,
+    hasApiKey: activeProvider.hasApiKey,
+    isConfigured: activeProvider.isConfigured
   });
-  let officialPricingMap = new Map();
 
-  const apiKey = await readSiliconFlowApiKey();
-  updateModelSyncState({
-    hasApiKey: Boolean(apiKey)
+  const buildCtx = (source, fetchedAt) => ({
+    providerId: activeProvider.id,
+    providerName: activeProvider.name,
+    defaultModel: activeProvider.defaultModel,
+    manualModels: activeProvider.manualModels,
+    source,
+    fetchedAt
   });
-  if (apiKey) {
+
+  // 0. 非强制刷新（首屏加载）优先命中当前服务商缓存，实现顶栏模型名秒显，并后台静默同步最新列表
+  if (!forceRefresh && activeProvider.isConfigured) {
+    const cachedFast = await store.readModelCache(activeProvider.id, activeProvider.baseUrl);
+    if (cachedFast && (cachedFast.rawModels.length > 0 || activeProvider.manualModels.length > 0)) {
+      const resolvedFromCache = buildNormalizedModelCatalog(
+        cachedFast.rawModels,
+        buildCtx('cache', cachedFast.fetchedAt)
+      );
+      updateModelSyncState({
+        source: 'cache',
+        fetchedAt: cachedFast.fetchedAt,
+        modelCount: resolvedFromCache.models.length
+      });
+      // 后台静默刷新，不阻塞首屏渲染
+      listProviderModels(activeProvider, { timeoutMs: 8000 })
+        .then(async (remoteModels) => {
+          const fetchedAt = new Date().toISOString();
+          await store.writeModelCache(activeProvider.id, activeProvider.baseUrl, remoteModels, fetchedAt);
+          const freshConfig = buildNormalizedModelCatalog(remoteModels, buildCtx('remote', fetchedAt));
+          updateModelSyncState({
+            source: 'remote',
+            fetchedAt,
+            error: null,
+            modelCount: freshConfig.models.length
+          });
+          broadcastLlmModelsUpdated({
+            reason: 'background_sync',
+            providerId: activeProvider.id,
+            providerName: activeProvider.name,
+            config: freshConfig,
+            syncStatus: modelSyncState
+          });
+        })
+        .catch(() => {
+          /* 后台静默同步失败保留缓存 */
+        });
+      return resolvedFromCache;
+    }
+  }
+
+  // 1. 在线拉取（首屏无缓存时用较短超时避免界面久等，手动刷新/保存时放宽至 15s）
+  if (activeProvider.isConfigured) {
     try {
-      const remoteModels = await fetchRemoteModelCatalog(apiKey);
-      try {
-        officialPricingMap = await fetchOfficialPricingMap(remoteModels);
-      } catch (pricingError) {
-        console.warn('⚠️ 官网价格页解析失败，继续使用本地价格兜底:', pricingError.message);
-      }
+      const remoteModels = await listProviderModels(activeProvider, {
+        timeoutMs: forceRefresh ? 15000 : 6000
+      });
       const fetchedAt = new Date().toISOString();
-      await writeRemoteModelCache(remoteModels, fetchedAt);
-      const resolvedConfig = buildResolvedModelConfig(remoteModels, enhancementConfig, 'remote', fetchedAt, officialPricingMap);
+      await store.writeModelCache(activeProvider.id, activeProvider.baseUrl, remoteModels, fetchedAt);
+      const resolvedConfig = buildNormalizedModelCatalog(remoteModels, buildCtx('remote', fetchedAt));
       updateModelSyncState({
         source: 'remote',
         fetchedAt,
@@ -1522,31 +719,25 @@ async function resolveModelCatalog(options = {}) {
       });
       return resolvedConfig;
     } catch (error) {
-      console.warn('⚠️ 在线模型列表拉取失败，准备回退缓存:', error.message);
+      console.warn(`⚠️ [${activeProvider.name}] 在线模型列表拉取失败，准备回退:`, error.message);
       updateModelSyncState({
         error: error.message
       });
       if (forceRefresh) {
-        console.warn('⚠️ 当前为手动刷新，在线失败后仍尝试使用缓存结果');
+        console.warn('⚠️ 当前为手动刷新，在线失败后回退本地缓存或手动模型');
       }
     }
   } else {
-    /** 无密钥时允许直接回退缓存/内置模型；这不是“错误”，否则首次安装会给人一种模型列表被阻塞的感觉 */
-    updateModelSyncState({
-      error: null
-    });
+    updateModelSyncState({ error: null });
   }
 
-  const cachedCatalog = await readRemoteModelCache();
-  if (cachedCatalog) {
-    if (apiKey) {
-      try {
-        officialPricingMap = await fetchOfficialPricingMap(cachedCatalog.rawModels);
-      } catch (pricingError) {
-        console.warn('⚠️ 缓存模型价格补全失败，继续使用本地价格兜底:', pricingError.message);
-      }
-    }
-    const resolvedConfig = buildResolvedModelConfig(cachedCatalog.rawModels, enhancementConfig, 'cache', cachedCatalog.fetchedAt, officialPricingMap);
+  // 2. 回退当前服务商缓存
+  const cachedCatalog = await store.readModelCache(activeProvider.id, activeProvider.baseUrl);
+  if (cachedCatalog && (cachedCatalog.rawModels.length > 0 || activeProvider.manualModels.length > 0)) {
+    const resolvedConfig = buildNormalizedModelCatalog(
+      cachedCatalog.rawModels,
+      buildCtx('cache', cachedCatalog.fetchedAt)
+    );
     updateModelSyncState({
       source: 'cache',
       fetchedAt: cachedCatalog.fetchedAt,
@@ -1555,17 +746,14 @@ async function resolveModelCatalog(options = {}) {
     return resolvedConfig;
   }
 
-  const builtinModels = buildBuiltinRawModels(enhancementConfig);
-  if (apiKey) {
-    try {
-      officialPricingMap = await fetchOfficialPricingMap(builtinModels);
-    } catch (pricingError) {
-      console.warn('⚠️ 内置模型价格补全失败，继续使用本地价格兜底:', pricingError.message);
-    }
-  }
-  const resolvedConfig = buildResolvedModelConfig(builtinModels, enhancementConfig, 'builtin', null, officialPricingMap);
+  // 3. 回退手动模型或预设内置列表
+  const fallbackRaw = activeProvider.fallbackModels.length
+    ? activeProvider.fallbackModels
+    : [];
+  const source = activeProvider.manualModels.length > 0 && fallbackRaw.length === 0 ? 'manual' : 'builtin';
+  const resolvedConfig = buildNormalizedModelCatalog(fallbackRaw, buildCtx(source, null));
   updateModelSyncState({
-    source: 'builtin',
+    source,
     fetchedAt: null,
     modelCount: resolvedConfig.models.length
   });
@@ -1905,8 +1093,7 @@ function createSplashWindow() {
       }
 
       splashShownAt = Date.now();
-      splashWindow.show();
-      splashWindow.focus();
+      ensureWindowVisible(splashWindow, { focus: true });
       logStartupStage('splash:did-finish-load-and-show');
       resolveOnce();
     });
@@ -1935,6 +1122,35 @@ function createSplashWindow() {
   });
 
   return splashReadyPromise;
+}
+
+/**
+ * 确保窗口在 Windows 集成终端（可能透传 STARTUPINFO.wShowWindow=SW_HIDE）下也能可靠弹出。
+ * Win32 仅会用继承的 SW_HIDE 覆写进程首次 ShowWindow，二次 show + moveTop 可彻底绕过。
+ * @param {import('electron').BrowserWindow | null} win
+ * @param {{ focus?: boolean }} [opts]
+ */
+function ensureWindowVisible(win, opts = {}) {
+  if (!win || win.isDestroyed()) return;
+  win.show();
+  if (opts.focus) {
+    win.focus();
+  }
+  if (process.platform === 'win32') {
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      if (win.isMinimized()) {
+        win.restore();
+      }
+      win.show();
+      if (typeof win.moveTop === 'function') {
+        win.moveTop();
+      }
+      if (opts.focus) {
+        win.focus();
+      }
+    }, 80);
+  }
 }
 
 /**
@@ -2097,13 +1313,6 @@ ${defaultComponentLibPath ? `COMPONENT_LIB_PATH=${defaultComponentLibPath.replac
 
 # Auto update check / 自动检查更新
 AUTO_CHECK_UPDATES=true
-
-# SiliconFlow API 密钥 / SiliconFlow API Key
-# 请通过应用程序设置页面配置 / Please configure through application settings page
-# SILICONFLOW_API_KEY=your_api_key_here
-
-# SiliconFlow：是否在 Chat Completions 中启用 enable_thinking（与设置页「模型思考」一致，默认关）
-SILICONFLOW_ENABLE_THINKING=false
 `;
 
     // 写入默认配置文件
@@ -2317,11 +1526,8 @@ async function createWindow() {
       mainWindow.maximize();
     }
 
-    // 显示窗口
-    mainWindow.show();
-
-    // 聚焦窗口
-    mainWindow.focus();
+    // 显示并聚焦窗口（兼容集成终端透传 SW_HIDE 的场景）
+    ensureWindowVisible(mainWindow, { focus: true });
     if (pendingSupabaseAuthCallbackPayload) {
       mainWindow.webContents.send(SUPABASE_AUTH_CALLBACK_CHANNEL, pendingSupabaseAuthCallbackPayload);
       pendingSupabaseAuthCallbackPayload = null;
@@ -2393,8 +1599,6 @@ app.whenReady().then(async () => {
 
   // 初始化用户配置文件
   await initializeUserConfig();
-
-  applySiliconFlowEnableThinkingToProcessEnv(await resolveSiliconFlowEnableThinking());
 
   setupAutoUpdater();
   createWindow();
@@ -2502,7 +1706,7 @@ ipcMain.handle('run-skills-agent-loop', async (event, payload) => {
       callLLM: async (messages, mdl, temp, meta) => {
         const temperature = typeof temp === 'number' ? temp : 0.2;
         if (meta && meta.mode === 'stream_markdown') {
-          const sr = await callSiliconFlowAPIStream(event.sender, messages, mdl, {
+          const sr = await callLlmAPIStream(event.sender, messages, mdl, {
             temperature,
             longOutput: true,
             chunkChannel: 'skills-agent-loop-final-stream-chunk'
@@ -2512,7 +1716,7 @@ ipcMain.handle('run-skills-agent-loop', async (event, payload) => {
           }
           return { content: sr.content || '' };
         }
-        const r = await callSiliconFlowAPI(messages, mdl, {
+        const r = await callLlmAPI(messages, mdl, {
           temperature,
           longOutput: true
         });
@@ -2655,9 +1859,14 @@ ipcMain.handle('refresh-model-list', async () => {
  * 获取模型同步状态
  */
 ipcMain.handle('get-model-sync-status', async () => {
+  const activeProvider = await getLlmProviderStore().getActiveProvider();
   return {
     ...modelSyncState,
-    hasApiKey: Boolean(await readSiliconFlowApiKey())
+    providerId: activeProvider.id,
+    providerName: activeProvider.name,
+    baseUrl: activeProvider.baseUrl,
+    hasApiKey: activeProvider.hasApiKey,
+    isConfigured: activeProvider.isConfigured
   };
 });
 
@@ -3168,9 +2377,6 @@ process.on('unhandledRejection', (reason, promise) => {
 // 获取设置值（从env.local文件）
 ipcMain.handle('get-settings', async (event, key) => {
   try {
-    if (key === 'siliconFlowEnableThinking') {
-      return (await resolveSiliconFlowEnableThinking()) ? 'true' : 'false';
-    }
     const value = await readSettingValue(key);
     if (value !== undefined && String(value).trim() !== '') {
       return value;
@@ -3465,12 +2671,6 @@ ipcMain.handle('save-settings', async (event, key, value) => {
 # This file contains sensitive configuration data
 # DO NOT commit this file to version control
 
-# SiliconFlow API Key
-SILICONFLOW_API_KEY=
-
-# SiliconFlow：是否在 Chat Completions 中启用 enable_thinking（true/false，默认 false）
-SILICONFLOW_ENABLE_THINKING=false
-
 # Project Storage Path
 PROJECT_STORAGE_PATH=${defaultStoragePath}
 
@@ -3509,9 +2709,6 @@ AUTO_CHECK_UPDATES=true`;
     await fs.writeFile(envPath, newContent, 'utf8');
 
     console.log(`${key}已保存到env.local文件`);
-    if (key === 'siliconFlowEnableThinking') {
-      applySiliconFlowEnableThinkingToProcessEnv(await resolveSiliconFlowEnableThinking());
-    }
     if (key === 'autoCheckUpdates') {
       broadcastUpdateStatus({
         autoCheckEnabled: value !== 'false'
@@ -3551,690 +2748,264 @@ ipcMain.handle('open-external', async (event, url) => {
   }
 });
 
-/**
- * 将 SiliconFlow API 密钥写入 `env.local`；传入空串时表示清空。
- * 路径按运行环境自动区分：开发环境写项目根目录，生产环境写用户数据目录。
- * @param {string} apiKey
- * @returns {Promise<{ success: boolean, path?: string, error?: string }>}
- */
-async function persistSiliconFlowApiKey(apiKey) {
+// 多服务商配置 IPC
+ipcMain.handle('get-llm-provider-config', async () => {
   try {
-    const envPath = getEnvPath();
-    const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-    console.log(
-      `📝 ${isDev ? '开发' : '生产'}环境：${apiKey ? '保存' : '清空'}API密钥 ->`,
-      envPath
-    );
-
-    let envContent = '';
-
-    // 尝试读取现有文件内容
-    try {
-      envContent = await fs.readFile(envPath, 'utf8');
-    } catch {
-      // 如果文件不存在，使用默认内容
-      envContent = `# Fast Hardware 环境配置文件 / Fast Hardware Environment Configuration
-# 此文件包含敏感的配置数据 / This file contains sensitive configuration data
-# 不要将此文件提交到版本控制中 / DO NOT commit this file to version control
-
-
-# SiliconFlow API 密钥 / SiliconFlow API Key
-# 用于访问SiliconFlow AI服务的API密钥 / API key for accessing SiliconFlow AI services
-
-SILICONFLOW_API_KEY=
-
-# SiliconFlow：模型思考 enable_thinking（与设置页一致，默认关）
-SILICONFLOW_ENABLE_THINKING=false
-`;
-    }
-
-    // 更新或添加API密钥
-    const lines = envContent.split('\n');
-    let found = false;
-
-    for (let i = 0; i < lines.length; i++) {
-      if (lines[i].startsWith('SILICONFLOW_API_KEY=')) {
-        lines[i] = `SILICONFLOW_API_KEY=${String(apiKey || '').trim()}`;
-        found = true;
-        break;
-      }
-    }
-
-    // 如果没找到，添加新行
-    if (!found) {
-      lines.push(`SILICONFLOW_API_KEY=${String(apiKey || '').trim()}`);
-    }
-
-    const newContent = lines.join('\n');
-
-    // 写入文件
-    await fs.writeFile(envPath, newContent, 'utf8');
-
-    console.log(`✅ API密钥已${apiKey ? '保存' : '清空'}到env.local文件`);
-    return { success: true, path: envPath };
+    const config = await getLlmProviderStore().getRendererConfig({ includeActivePlainKey: true });
+    return { success: true, ...config };
   } catch (error) {
-    console.error(`❌ ${apiKey ? '保存' : '清空'}API密钥失败:`, error);
     return { success: false, error: error.message };
   }
-}
-
-// 保存API密钥到env.local文件
-ipcMain.handle('save-api-key', async (event, apiKey) => {
-  return persistSiliconFlowApiKey(String(apiKey || '').trim());
 });
 
-// 清空API密钥（开发/生产环境路径与 save-api-key 同源）
+ipcMain.handle('save-llm-provider-config', async (_event, payload) => {
+  try {
+    const store = getLlmProviderStore();
+    const saved = await store.saveProviderConfig(payload);
+    const catalog = await resolveModelCatalog({ forceRefresh: true });
+    const rendererConfig = await store.getRendererConfig({ includeActivePlainKey: true });
+    const syncStatus = {
+      ...modelSyncState,
+      providerId: saved.activeProvider.id,
+      providerName: saved.activeProvider.name,
+      baseUrl: saved.activeProvider.baseUrl,
+      hasApiKey: saved.activeProvider.hasApiKey,
+      isConfigured: saved.activeProvider.isConfigured
+    };
+    broadcastLlmModelsUpdated({
+      reason: 'provider_saved',
+      providerId: saved.activeProvider.id,
+      providerName: saved.activeProvider.name,
+      config: catalog,
+      syncStatus
+    });
+    return {
+      success: true,
+      activeProvider: rendererConfig.activeProvider,
+      providers: rendererConfig.providers,
+      catalog,
+      syncStatus
+    };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('clear-llm-provider-config', async (_event, providerId) => {
+  try {
+    const store = getLlmProviderStore();
+    const cleared = await store.clearProviderConfig(providerId);
+    const catalog = await resolveModelCatalog({ forceRefresh: false });
+    const rendererConfig = await store.getRendererConfig({ includeActivePlainKey: true });
+    const syncStatus = {
+      ...modelSyncState,
+      providerId: cleared.activeProvider.id,
+      providerName: cleared.activeProvider.name,
+      baseUrl: cleared.activeProvider.baseUrl,
+      hasApiKey: cleared.activeProvider.hasApiKey,
+      isConfigured: cleared.activeProvider.isConfigured
+    };
+    broadcastLlmModelsUpdated({
+      reason: 'provider_cleared',
+      providerId: cleared.activeProvider.id,
+      providerName: cleared.activeProvider.name,
+      config: catalog,
+      syncStatus
+    });
+    return {
+      success: true,
+      activeProvider: rendererConfig.activeProvider,
+      providers: rendererConfig.providers,
+      catalog,
+      syncStatus
+    };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('test-llm-provider-connection', async (_event, payload) => {
+  try {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const providerId = String(p.providerId || 'custom').trim();
+    const preset = getProviderPresetById(providerId);
+    const probeProvider = {
+      id: providerId,
+      name: String(p.name || preset?.name || providerId).trim(),
+      api: String(p.api || preset?.api || 'openai-completions').trim(),
+      baseUrl: normalizeBaseUrl(p.baseUrl, preset?.baseUrl || ''),
+      apiKey: String(p.apiKey || '').trim(),
+      requiresApiKey: preset ? preset.requiresApiKey : false,
+      defaultModel: String(p.defaultModel || preset?.defaultModel || '').trim(),
+      manualModels: parseManualModelIds(p.manualModels)
+    };
+    const result = await testProviderConnection(probeProvider);
+    return result;
+  } catch (error) {
+    return { success: false, modelsCount: 0, rawModels: [], message: '', error: error.message };
+  }
+});
+
+// 向下兼容：旧版 API 密钥 IPC 桥接到多服务商存储
+ipcMain.handle('save-api-key', async (_event, apiKey) => {
+  try {
+    const store = getLlmProviderStore();
+    const active = await store.getActiveProvider();
+    await store.saveProviderConfig({
+      providerId: active.id,
+      baseUrl: active.baseUrl,
+      apiKey: String(apiKey || '').trim(),
+      setActive: true
+    });
+    const catalog = await resolveModelCatalog({ forceRefresh: true });
+    broadcastLlmModelsUpdated({
+      reason: 'api_key_saved',
+      providerId: active.id,
+      providerName: active.name,
+      config: catalog,
+      syncStatus: modelSyncState
+    });
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+// 清空当前激活服务商的 API 密钥（向下兼容）
 ipcMain.handle('clear-api-key', async () => {
-  return persistSiliconFlowApiKey('');
+  try {
+    const store = getLlmProviderStore();
+    const active = await store.getActiveProvider();
+    await store.clearProviderConfig(active.id);
+    const catalog = await resolveModelCatalog({ forceRefresh: false });
+    broadcastLlmModelsUpdated({
+      reason: 'api_key_cleared',
+      providerId: active.id,
+      providerName: active.name,
+      config: catalog,
+      syncStatus: modelSyncState
+    });
+    return { success: true };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
 });
 
-// 从env.local文件读取API密钥
+// 读取当前激活服务商的 API 密钥（向下兼容）
 ipcMain.handle('load-api-key', async () => {
   try {
-    // 区分开发环境和生产环境
-    const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
-    let envPath;
-    
-    if (isDev) {
-      // 开发环境：从项目根目录读取 env.local
-      envPath = path.join(__dirname, 'env.local');
-      console.log('📖 开发环境：从项目根目录读取API密钥:', envPath);
-    } else {
-      // 生产环境：从 AppData 读取 env.local
-      envPath = path.join(app.getPath('userData'), 'env.local');
-      console.log('📖 生产环境：从用户数据目录读取API密钥:', envPath);
-    }
-
-    // 读取文件内容
-    const envContent = await fs.readFile(envPath, 'utf8');
-    const lines = envContent.split('\n');
-
-    // 查找API密钥
-    for (const line of lines) {
-      if (line.startsWith('SILICONFLOW_API_KEY=')) {
-        const apiKey = line.substring('SILICONFLOW_API_KEY='.length).trim();
-        console.log('✅ API密钥读取成功');
-        return { success: true, apiKey: apiKey || null };
-      }
-    }
-
-    // 如果没找到，返回null
-    console.log('⚠️ 未找到API密钥配置');
-    return { success: true, apiKey: null };
+    const active = await getLlmProviderStore().getActiveProvider();
+    return {
+      success: true,
+      apiKey: active.apiKey || null,
+      isConfigured: active.isConfigured,
+      providerId: active.id,
+      providerName: active.name,
+      baseUrl: active.baseUrl
+    };
   } catch (error) {
-    console.log('❌ 读取API密钥失败:', error.message);
-    return { success: false, error: error.message, apiKey: null };
+    console.log('❌ 读取 AI 服务配置失败:', error.message);
+    return { success: false, error: error.message, apiKey: null, isConfigured: false };
   }
 });
 
 /**
- * 从 SiliconFlow Chat Completions 的 choice.message 提取正文（兼容数组型 content；无 content 时回退 reasoning_content）
- * @param {object|null|undefined} message
- * @returns {string}
- */
-function extractSiliconFlowChoiceMessageContent(message) {
-  if (!message || typeof message !== 'object') return '';
-  const c = message.content;
-  if (typeof c === 'string') return c;
-  if (Array.isArray(c)) {
-    return c
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part === 'object') {
-          if (typeof part.text === 'string') return part.text;
-          if (part.type === 'text' && typeof part.text === 'string') return part.text;
-        }
-        return '';
-      })
-      .join('');
-  }
-  return '';
-}
-
-/**
- * 从 Chat Completions **流式** SSE chunk 的 JSON 提取增量文本（OpenAI 兼容 `choices[0].delta`）
- * @param {object|null|undefined} obj - `data: {...}` 解析后的对象
- * @param {{ userFacingOnly?: boolean }} [options] - `userFacingOnly` 默认 true：不把 `reasoning_content` 混入用户可见流/最终结果，避免直连气泡先闪「未读盘/思考」再被正文覆盖。
- * @returns {string}
- */
-function extractSiliconFlowStreamDelta(obj, options = {}) {
-  const userFacingOnly = options.userFacingOnly !== false;
-  if (!obj || typeof obj !== 'object') return '';
-  const choice = obj.choices && obj.choices[0];
-  if (!choice || typeof choice !== 'object') return '';
-  const delta = choice.delta;
-  if (!delta || typeof delta !== 'object') return '';
-  if (typeof delta.content === 'string') return delta.content;
-  if (Array.isArray(delta.content)) {
-    return delta.content
-      .map((part) => {
-        if (typeof part === 'string') return part;
-        if (part && typeof part === 'object') {
-          if (typeof part.text === 'string') return part.text;
-          if (part.type === 'text' && typeof part.text === 'string') return part.text;
-        }
-        return '';
-      })
-      .join('');
-  }
-  if (!userFacingOnly && typeof delta.reasoning_content === 'string') return delta.reasoning_content;
-  return '';
-}
-
-/**
- * 从 SiliconFlow HTTP 错误 JSON 提取可读说明（兼容 OpenAI 风格 `error: { message, code }` 与 SiliconCloud 顶层 `code`/`message`）
- * @param {object|null|undefined} responseData - `JSON.parse` 后的响应体
- * @returns {{ message: string, code: string|number|null }}
- */
-function parseSiliconFlowErrorPayload(responseData) {
-  if (!responseData || typeof responseData !== 'object') {
-    return { message: '', code: null };
-  }
-  const nested = responseData.error;
-  if (nested && typeof nested === 'object') {
-    const m = typeof nested.message === 'string' ? nested.message.trim() : '';
-    const c = nested.code != null ? nested.code : null;
-    if (m || c != null) {
-      return { message: m || '未知错误', code: c };
-    }
-  }
-  const topMsg = typeof responseData.message === 'string' ? responseData.message.trim() : '';
-  const topCode = responseData.code != null ? responseData.code : null;
-  if (topMsg || topCode != null) {
-    return { message: topMsg || '未知错误', code: topCode };
-  }
-  return { message: '', code: null };
-}
-
-/** 普通对话默认最大生成 token（与文档示例量级一致；过大易触发服务端 500 / code 50507） */
-const SILICONFLOW_DEFAULT_CHAT_MAX_TOKENS = 8192;
-
-/** Skills Agent 等长输出场景的上限（仍须低于多数模型输出上限，避免顶满上下文） */
-const SILICONFLOW_LONG_OUTPUT_MAX_TOKENS = 32768;
-
-/** 请求体允许的单次 max_tokens 硬顶（历史上误用 100000 曾导致 SiliconFlow 返回未知错误） */
-const SILICONFLOW_MAX_TOKENS_HARD_CAP = 32768;
-
-/**
- * 解析本次请求的 max_tokens（禁止再使用 100000 级「顶格」值）
- * @param {{ temperature?: number, max_tokens?: number, longOutput?: boolean }} [options]
- * @returns {number}
- */
-function resolveSiliconFlowMaxTokens(options = {}) {
-  if (typeof options.max_tokens === 'number' && options.max_tokens > 0) {
-    return Math.min(Math.floor(options.max_tokens), SILICONFLOW_MAX_TOKENS_HARD_CAP);
-  }
-  if (options.longOutput === true) {
-    return SILICONFLOW_LONG_OUTPUT_MAX_TOKENS;
-  }
-  return SILICONFLOW_DEFAULT_CHAT_MAX_TOKENS;
-}
-
-/**
- * 将模型 ID 中的易混 Unicode 规范为 ASCII，便于与官方 `model` 字符串匹配（避免全角「．」导致误判）。
- * @param {string} modelName
- * @returns {string}
- */
-function normalizeModelIdForSiliconFlowChecks(modelName) {
-  return String(modelName || '')
-    .trim()
-    .replace(/\uFEFF/g, '')
-    .replace(/\uFF0E/g, '.');
-}
-
-/**
- * 是否允许在请求体中带 `enable_thinking`（**仅白名单**）。
- * SiliconFlow 仅部分模型支持该字段；未列出的模型（含 **Qwen2.5-VL** 等）带上会 **400**。
- * 与 `docs.siliconflow.com` Chat Completions 说明一致，并包含已验证的 **Qwen3.5-27B** 文本线。
- * @param {string} modelName - `model` 字段
- * @returns {boolean} 仅在为 true 时写入 `enable_thinking`
- */
-function modelAllowsSiliconFlowEnableThinkingParameter(modelName) {
-  const m = normalizeModelIdForSiliconFlowChecks(modelName);
-  if (!m) return false;
-  const lower = m.toLowerCase();
-
-  // 视觉 / Qwen-VL：一律不传（与是否发图无关，避免时序与 ID 变体问题）
-  if (lower.includes('qwen2.5-vl') || lower.includes('qwen2-vl')) return false;
-  if (lower.includes('qwen3.5-vl') || lower.includes('qwen3-vl')) return false;
-  if (lower.includes('qwen3-') && lower.includes('-vl')) return false;
-
-  /** @type {string[]} 前缀匹配（小写） */
-  const allowedPrefixes = [
-    'qwen/qwen3-8b',
-    'qwen/qwen3-14b',
-    'qwen/qwen3-32b',
-    'qwen/qwen3-30b-a3b',
-    'qwen/qwen3-235b-a22b',
-    'qwen/qwen3.5-',
-    'tencent/hunyuan-a13b-instruct',
-    'zai-org/glm-4.6v',
-    'zai-org/glm-4.5v',
-    'deepseek-ai/deepseek-v3.1',
-    'deepseek-ai/deepseek-v3.2'
-  ];
-
-  for (const p of allowedPrefixes) {
-    if (lower === p || lower.startsWith(p)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * SiliconFlow 流式 Chat Completions（SSE）；增量经 `webContents.send(chunkChannel)` 发往渲染进程（默认 `siliconflow-chat-stream-chunk`）
+ * 统一多服务商流式 Chat Completions（SSE）；增量经 `webContents.send(chunkChannel)` 发往渲染进程。
  * @param {import('electron').WebContents} webContents
  * @param {Array} messages
  * @param {string} model
- * @param {{ temperature?: number, max_tokens?: number, longOutput?: boolean, siliconFlowEnableThinking?: boolean, chunkChannel?: string }} [options] - `chunkChannel` 缺省为 `siliconflow-chat-stream-chunk`；Agent 最终 synthesis 用 `skills-agent-loop-final-stream-chunk`
- * @returns {Promise<{ success: boolean, content?: string, error?: string, statusCode?: number, errorType?: string, debugInfo?: object }>}
+ * @param {{ temperature?: number, max_tokens?: number, maxTokens?: number, longOutput?: boolean, chunkChannel?: string, tools?: Array<any>, toolChoice?: any, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ success: boolean, content?: string, toolCalls?: Array<any>, error?: string, statusCode?: number, errorType?: string }>
  */
-function callSiliconFlowAPIStream(webContents, messages, model, options = {}) {
-  return new Promise((resolve) => {
-    let settled = false;
-    /** @type {NodeJS.Timeout|null} */
-    let timeoutId = null;
-    /** @param {any} r */
-    const finish = (r) => {
-      if (settled) return;
-      settled = true;
-      if (timeoutId != null) {
-        clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-      resolve(r);
-    };
-
-    const temperature = typeof options.temperature === 'number' ? options.temperature : 0.7;
-    /** 不 await：在 Promise executor 内同步拉起请求 */
-    readSiliconFlowApiKey()
-      .then((apiKey) => {
-        if (!apiKey) {
-          finish({ success: false, error: '未找到SiliconFlow API密钥，请在设置中配置' });
-          return;
-        }
-        return (async () => {
-          let enableThinking = await resolveSiliconFlowEnableThinking();
-          if (typeof options.siliconFlowEnableThinking === 'boolean') {
-            enableThinking = options.siliconFlowEnableThinking;
-          }
-          const thinkingParamAllowed = modelAllowsSiliconFlowEnableThinkingParameter(model);
-          const requestData = {
-            model: model,
-            messages: messages,
-            stream: true,
-            max_tokens: resolveSiliconFlowMaxTokens(options),
-            temperature
-          };
-          if (thinkingParamAllowed) {
-            requestData.enable_thinking = enableThinking;
-          }
-          if (!thinkingParamAllowed) {
-            delete requestData.enable_thinking;
-          }
-
-          const thinkingBodySummary = thinkingParamAllowed
-            ? `已写入 enable_thinking=${requestData.enable_thinking}（${enableThinking ? '开启思考' : '关闭思考'}）`
-            : '未写入 enable_thinking（本模型不在白名单，避免无效字段/400）';
-          console.log(
-            '[chat-api] SiliconFlow 流式请求 stream=true |',
-            thinkingBodySummary,
-            '| 渲染层覆盖 siliconFlowEnableThinking:',
-            typeof options.siliconFlowEnableThinking === 'boolean' ? options.siliconFlowEnableThinking : '—',
-            '| 模型:',
-            model
-          );
-
-          const data = JSON.stringify(requestData);
-          /** @type {import('https').ClientRequest|undefined} */
-          let req;
-          timeoutId = setTimeout(() => {
-            try {
-              req?.destroy();
-            } catch {
-              /* empty */
-            }
-            finish({ success: false, error: 'API请求超时 (180秒)' });
-          }, 180000);
-
-          const httpOptions = {
-            hostname: 'api.siliconflow.cn',
-            port: 443,
-            path: '/v1/chat/completions',
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${apiKey}`,
-              'Content-Type': 'application/json',
-              'Content-Length': Buffer.byteLength(data)
-            }
-          };
-
-          req = https.request(httpOptions, (res) => {
-            if (res.statusCode !== 200) {
-              let body = '';
-              res.setEncoding('utf8');
-              res.on('data', (chunk) => {
-                body += chunk;
-              });
-              res.on('end', () => {
-                let responseData = null;
-                try {
-                  responseData = JSON.parse(body);
-                } catch {
-                  /* empty */
-                }
-                const { message: sfErrMsg, code: sfErrCode } = parseSiliconFlowErrorPayload(responseData);
-                const friendlyErr = sfErrMsg || body.substring(0, 200) || '未知错误';
-                finish({
-                  success: false,
-                  statusCode: res.statusCode,
-                  errorType: responseData?.error?.type || '未知',
-                  error:
-                    sfErrCode != null
-                      ? `API请求失败: ${res.statusCode} - ${friendlyErr} (code: ${sfErrCode})`
-                      : `API请求失败: ${res.statusCode} - ${friendlyErr}`
-                });
-              });
-              return;
-            }
-
-            let sseBuffer = '';
-            let fullContent = '';
-            res.setEncoding('utf8');
-            res.on('data', (chunk) => {
-              sseBuffer += chunk;
-              const parts = sseBuffer.split('\n');
-              sseBuffer = parts.pop() || '';
-              for (const line of parts) {
-                const trimmed = line.trim();
-                if (!trimmed.startsWith('data:')) continue;
-                const dataStr = trimmed.slice(5).trim();
-                if (dataStr === '[DONE]') continue;
-                try {
-                  const json = JSON.parse(dataStr);
-                  const delta = extractSiliconFlowStreamDelta(json);
-                  if (delta) {
-                    fullContent += delta;
-                    try {
-                      if (webContents && !webContents.isDestroyed()) {
-                        const ch =
-                          typeof options.chunkChannel === 'string' && options.chunkChannel.trim()
-                            ? options.chunkChannel.trim()
-                            : 'siliconflow-chat-stream-chunk';
-                        webContents.send(ch, { delta });
-                      }
-                    } catch {
-                      /* empty */
-                    }
-                  }
-                } catch {
-                  /* 单行解析失败则跳过 */
-                }
-              }
-            });
-            res.on('end', () => {
-              const chunkChan =
-                typeof options.chunkChannel === 'string' && options.chunkChannel.trim()
-                  ? options.chunkChannel.trim()
-                  : 'siliconflow-chat-stream-chunk';
-              if (sseBuffer.trim()) {
-                for (const line of sseBuffer.split('\n')) {
-                  const trimmed = line.trim();
-                  if (!trimmed.startsWith('data:')) continue;
-                  const dataStr = trimmed.slice(5).trim();
-                  if (dataStr === '[DONE]') continue;
-                  try {
-                    const json = JSON.parse(dataStr);
-                    const delta = extractSiliconFlowStreamDelta(json);
-                    if (delta) {
-                      fullContent += delta;
-                      try {
-                        if (webContents && !webContents.isDestroyed()) {
-                          webContents.send(chunkChan, { delta });
-                        }
-                      } catch {
-                        /* empty */
-                      }
-                    }
-                  } catch {
-                    /* empty */
-                  }
-                }
-              }
-              const text = String(fullContent || '').trim();
-              finish({
-                success: true,
-                content: text || '无响应内容'
-              });
-            });
-          });
-
-          req.on('error', (error) => {
-            finish({ success: false, error: `网络请求失败: ${error.message}` });
-          });
-
-          req.write(data);
-          req.end();
-        })();
-      })
-      .catch((e) => {
-        finish({ success: false, error: `调用AI API失败: ${e?.message || String(e)}` });
-      });
-  });
-}
-
-/**
- * 调用SiliconFlow AI API
- * @param {Array} messages - 消息数组
- * @param {string} model - 使用的模型
- * @param {{ temperature?: number, max_tokens?: number, longOutput?: boolean, siliconFlowEnableThinking?: boolean }} [options] - `longOutput:true` 用于 Agent 多轮等长输出；`siliconFlowEnableThinking` 若传入则覆盖设置（如寒暄强制 `false`）
- * @returns {Promise<Object>} API响应结果
- */
-async function callSiliconFlowAPI(messages, model, options = {}) {
+async function callLlmAPIStream(webContents, messages, model, options = {}) {
   try {
-    console.log('🔑 正在读取API密钥...');
-
-    const apiKey = await readSiliconFlowApiKey();
-    if (!apiKey) {
-      console.log('❌ 未找到有效的API密钥');
-      throw new Error('未找到SiliconFlow API密钥，请在设置中配置');
+    const activeProvider = await getLlmProviderStore().getActiveProvider();
+    const resolvedModel = String(model || activeProvider.defaultModel || '').trim();
+    if (!resolvedModel) {
+      return { success: false, error: '未选择可用的 AI 模型，请在模型选择器中先选择一个模型' };
     }
 
-    console.log('✅ API密钥读取成功');
+    const chunkChan =
+      typeof options.chunkChannel === 'string' && options.chunkChannel.trim()
+        ? options.chunkChannel.trim()
+        : 'llm-chat-stream-chunk';
 
-    let enableThinking = await resolveSiliconFlowEnableThinking();
-    if (typeof options.siliconFlowEnableThinking === 'boolean') {
-      enableThinking = options.siliconFlowEnableThinking;
-    }
-    const thinkingParamAllowed = modelAllowsSiliconFlowEnableThinkingParameter(model);
-    console.log('🧠 SiliconFlow enable_thinking 偏好:', enableThinking, '白名单允许带参:', thinkingParamAllowed);
-
-    const temperature = typeof options.temperature === 'number' ? options.temperature : 0.7;
-
-    const requestData = {
-      model: model,
-      messages: messages,
-      stream: false, // 先实现非流式，后续添加流式
-      max_tokens: resolveSiliconFlowMaxTokens(options),
-      temperature
-    };
-    if (thinkingParamAllowed) {
-      requestData.enable_thinking = enableThinking;
-    }
-    if (!thinkingParamAllowed) {
-      delete requestData.enable_thinking;
-    }
-
-    const thinkingBodySummary = thinkingParamAllowed
-      ? `已写入 enable_thinking=${requestData.enable_thinking}（${enableThinking ? '开启思考' : '关闭思考'}）`
-      : '未写入 enable_thinking（本模型不在白名单，避免无效字段/400）';
     console.log(
-      '[chat-api] SiliconFlow 请求体:',
-      thinkingBodySummary,
-      '| 渲染层覆盖 siliconFlowEnableThinking:',
-      typeof options.siliconFlowEnableThinking === 'boolean' ? options.siliconFlowEnableThinking : '—',
+      '[chat-api] 多服务商流式请求 | 服务商:',
+      activeProvider.name,
+      '| BaseURL:',
+      activeProvider.baseUrl,
       '| 模型:',
-      model
+      resolvedModel
     );
 
-    // 发起HTTP请求
-    console.log('🌐 正在发送HTTP请求到SiliconFlow API...');
-    console.log('📊 请求数据大小:', `${Buffer.byteLength(JSON.stringify(requestData))} bytes`);
-
-    const response = await new Promise((resolve, reject) => {
-      const data = JSON.stringify(requestData);
-      /** 勿命名为 `options`，避免遮蔽 `callSiliconFlowAPI` 的第三参 */
-      const httpOptions = {
-        hostname: 'api.siliconflow.cn',
-        port: 443,
-        path: '/v1/chat/completions',
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(data)
-        }
-      };
-
-      const req = https.request(httpOptions, (res) => {
-        console.log('📡 HTTP响应状态码:', res.statusCode);
-        console.log('📡 HTTP响应头:', res.headers['content-type']);
-
-        let body = '';
-
-        res.on('data', (chunk) => {
-          body += chunk;
-        });
-
-        res.on('end', () => {
-          console.log('📦 响应数据大小:', `${body.length} bytes`);
-
-          try {
-            const responseData = JSON.parse(body);
-
-            if (res.statusCode === 200) {
-              console.log('✅ API响应解析成功');
-              const msg = responseData.choices[0]?.message;
-              let content = extractSiliconFlowChoiceMessageContent(msg);
-              if (!String(content || '').trim() && msg && typeof msg.reasoning_content === 'string') {
-                content = msg.reasoning_content;
-              }
-              if (!String(content || '').trim()) {
-                content = '无响应内容';
-              }
-              resolve({
-                success: true,
-                content,
-                usage: responseData.usage
-              });
-            } else {
-              const { message: sfErrMsg, code: sfErrCode } = parseSiliconFlowErrorPayload(responseData);
-              const friendlyErr = sfErrMsg || '未知错误';
-              // 详细的错误日志
-              console.error('❌ API返回错误状态 - 详细信息:');
-              console.error('📊 状态码:', res.statusCode);
-              console.error('📊 完整响应体:', JSON.stringify(responseData, null, 2));
-              console.error('📊 响应体原始内容 (前1000字符):', body.substring(0, 1000));
-              console.error('📊 错误类型:', responseData.error?.type || '未知');
-              console.error('📊 错误代码:', responseData.error?.code ?? sfErrCode ?? '未知');
-              console.error('📊 错误消息:', responseData.error?.message || friendlyErr);
-              console.error('📊 错误参数:', responseData.error?.param || '无');
-              console.error('📊 响应头:', JSON.stringify(res.headers));
-              
-              // 特别针对500错误 - 收集详细分析数据
-              let debugInfo = null;
-              if (res.statusCode === 500) {
-                // 统计图片信息
-                let imageCount = 0;
-                let totalImageSize = 0;
-                const imageDetails = [];
-                
-                requestData.messages.forEach(msg => {
-                  if (Array.isArray(msg.content)) {
-                    msg.content.forEach(c => {
-                      if (c.type === 'image_url' && c.image_url?.url) {
-                        imageCount++;
-                        const imageData = c.image_url.url;
-                        const sizeInBytes = (imageData.length * 3) / 4;
-                        const sizeInMB = (sizeInBytes / 1024 / 1024).toFixed(2);
-                        totalImageSize += sizeInBytes;
-                        imageDetails.push({
-                          index: imageCount,
-                          sizeInMB: sizeInMB,
-                          sizeInBytes: sizeInBytes
-                        });
-                      }
-                    });
-                  }
-                });
-                
-                const requestBodySize = Buffer.byteLength(JSON.stringify(requestData));
-                
-                debugInfo = {
-                  hasImages: imageCount > 0,
-                  imageCount: imageCount,
-                  imageDetails: imageDetails,
-                  totalImageSizeInMB: (totalImageSize / 1024 / 1024).toFixed(2),
-                  totalImageSizeInBytes: totalImageSize,
-                  requestBodySizeInMB: (requestBodySize / 1024 / 1024).toFixed(2),
-                  requestBodySizeInBytes: requestBodySize,
-                  messageCount: requestData.messages.length,
-                  model: requestData.model,
-                  maxTokens: requestData.max_tokens,
-                  responseBody: body.substring(0, 1000),
-                  responseHeaders: res.headers
-                };
-              }
-              
-              const apiErrorText =
-                sfErrCode != null
-                  ? `API请求失败: ${res.statusCode} - ${friendlyErr} (code: ${sfErrCode})`
-                  : `API请求失败: ${res.statusCode} - ${friendlyErr}`;
-
-              resolve({
-                success: false,
-                statusCode: res.statusCode,
-                errorType: responseData.error?.type || '未知',
-                error: apiErrorText,
-                rawError: responseData.error ?? responseData,
-                debugInfo: debugInfo // 500错误的详细调试信息
-              });
-            }
-          } catch (parseError) {
-            console.error('❌ 响应数据解析失败:', parseError.message);
-            console.error('🔍 原始响应内容 (前500字符):', body.substring(0, 500));
-            console.error('🔍 响应内容长度:', body.length);
-            resolve({
-              success: false,
-              statusCode: res.statusCode,
-              error: `解析响应失败: ${parseError.message}`,
-              rawResponse: body.substring(0, 500)
-            });
+    return await chatCompletionStream(activeProvider, {
+      messages,
+      model: resolvedModel,
+      temperature: options.temperature,
+      max_tokens: options.max_tokens,
+      maxTokens: options.maxTokens,
+      longOutput: options.longOutput,
+      tools: options.tools,
+      toolChoice: options.toolChoice,
+      signal: options.signal,
+      onDelta: (delta) => {
+        try {
+          if (webContents && !webContents.isDestroyed()) {
+            webContents.send(chunkChan, { delta });
           }
-        });
-      });
-
-      req.on('error', (error) => {
-        console.log('❌ HTTP请求失败:', error.message);
-        resolve({
-          success: false,
-          error: `网络请求失败: ${error.message}`
-        });
-      });
-
-      req.write(data);
-      req.end();
-
-      console.log('📤 HTTP请求已发送，等待响应...');
+        } catch {
+          /* 忽略渲染进程已关闭 */
+        }
+      }
     });
-
-    return response;
-
   } catch (error) {
     return {
       success: false,
-      error: `调用AI API失败: ${error.message}`
+      error: `调用 AI 服务失败: ${error?.message || String(error)}`
+    };
+  }
+}
+
+/**
+ * 统一多服务商非流式 Chat Completions。
+ * @param {Array} messages - 消息数组
+ * @param {string} model - 使用的模型
+ * @param {{ temperature?: number, max_tokens?: number, maxTokens?: number, longOutput?: boolean, tools?: Array<any>, toolChoice?: any, signal?: AbortSignal }} [options]
+ * @returns {Promise<{ success: boolean, content?: string, toolCalls?: Array<any>, usage?: any, error?: string, statusCode?: number, errorType?: string }>
+ */
+async function callLlmAPI(messages, model, options = {}) {
+  try {
+    const activeProvider = await getLlmProviderStore().getActiveProvider();
+    const resolvedModel = String(model || activeProvider.defaultModel || '').trim();
+    if (!resolvedModel) {
+      return { success: false, error: '未选择可用的 AI 模型，请在模型选择器中先选择一个模型' };
+    }
+
+    console.log(
+      '[chat-api] 多服务商非流式请求 | 服务商:',
+      activeProvider.name,
+      '| BaseURL:',
+      activeProvider.baseUrl,
+      '| 模型:',
+      resolvedModel
+    );
+
+    return await chatCompletion(activeProvider, {
+      messages,
+      model: resolvedModel,
+      temperature: options.temperature,
+      max_tokens: options.max_tokens,
+      maxTokens: options.maxTokens,
+      longOutput: options.longOutput,
+      tools: options.tools,
+      toolChoice: options.toolChoice,
+      signal: options.signal
+    });
+  } catch (error) {
+    return {
+      success: false,
+      error: `调用 AI 服务失败: ${error?.message || String(error)}`
     };
   }
 }
@@ -4244,13 +3015,13 @@ async function callSiliconFlowAPI(messages, model, options = {}) {
  * @param {import('electron').IpcMainInvokeEvent} event
  * @param {Array<{role:string, content: unknown}>} messages
  * @param {string} model
- * @param {{ siliconFlowEnableThinking?: boolean, stream?: boolean }} [apiOptions] - `stream:false` 关闭 SSE（上下文压缩、内部 LLM 等）
+ * @param {{ stream?: boolean }} [apiOptions] - `stream:false` 关闭 SSE（上下文压缩、内部 LLM 等）
  */
 ipcMain.handle('chatWithAI', async (event, messages, model, apiOptions = {}) => {
   const startTime = Date.now();
   const callOpts = apiOptions && typeof apiOptions === 'object' ? apiOptions : {};
   const useStream = callOpts.stream !== false;
-  console.log('🔄 开始调用SiliconFlow AI API...', useStream ? '(流式)' : '(非流式)');
+  console.log('🔄 开始调用统一 LLM API...', useStream ? '(流式)' : '(非流式)');
   console.log('📝 模型:', model);
   console.log('💬 消息数量:', messages.length);
   console.log('⏱️ 开始时间:', new Date(startTime).toLocaleTimeString());
@@ -4263,8 +3034,8 @@ ipcMain.handle('chatWithAI', async (event, messages, model, apiOptions = {}) => 
   try {
     const result = await Promise.race([
       useStream
-        ? callSiliconFlowAPIStream(event.sender, messages, model, callOpts)
-        : callSiliconFlowAPI(messages, model, callOpts),
+        ? callLlmAPIStream(event.sender, messages, model, callOpts)
+        : callLlmAPI(messages, model, callOpts),
       timeoutPromise
     ]);
 

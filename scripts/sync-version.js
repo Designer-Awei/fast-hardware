@@ -2,7 +2,7 @@
  * 从 `package.json` 读取 `version`，同步到仓库内用于展示/打包说明的散落字符串。
  *
  * - **不修改** `package-lock.json` 中第三方依赖的版本范围（如 `~0.2.3`）。
- * - **不修改** `model_config.json`（其 `version` 为模型清单模式版本，非 App semver）。
+ * - 同步应用版本号至主界面与相关配置。
  * - **不修改** `0-Change-Log.md`（避免误替换历史版本号段落）。
  * - **不修改** `README.md` / `README_EN.md`（文档正文由人工维护，避免仅版本号自动变化造成描述不一致）。
  * - **`npm run dist`** 经 `scripts/build-dist.js` 会在打包前调用 `syncVersionFromPackageJson()`。

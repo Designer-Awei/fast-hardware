@@ -516,11 +516,11 @@ class ChatManager {
         /** @type {string} */
         this._activeProjectSessionKey = 'project:default-unnamed';
         this.isTyping = false;
-        this.selectedModel = 'Qwen/Qwen3.5-27B';
-        this.defaultChatModel = 'Qwen/Qwen3.5-27B';
+        this.selectedModel = 'Qwen/Qwen3.6-27B';
+        this.defaultChatModel = 'Qwen/Qwen3.6-27B';
         this.defaultThinkingModel = 'Qwen/Qwen3-8B';
-        /** 与默认对话模型一致：Qwen3.5-27B 已支持多模态，仅作配置回退与「defaults.visual」对齐 */
-        this.defaultVisualModel = 'Qwen/Qwen3.5-27B';
+        /** 与默认对话模型一致：Qwen3.6-27B 支持多模态，仅作配置回退与「defaults.visual」对齐 */
+        this.defaultVisualModel = 'Qwen/Qwen3.6-27B';
         this.uploadedImages = []; // 支持多图上传
         this.currentImageIndex = 0; // 当前显示的图片索引
         this.hidePreviewTimeout = null; // 延迟隐藏定时器
@@ -721,25 +721,11 @@ class ChatManager {
         }
 
         const defaultChatModel = window.modelConfigManager.getDefaultModel('chat');
-        const defaultThinkingModel = window.modelConfigManager.getDefaultModel('thinking');
         const defaultVisualModel = window.modelConfigManager.getDefaultModel('visual');
+        const preferredChatName = window.modelConfigManager.getPreferredModelName('chat');
 
-        const getPreferred = (type, fallbackName) => {
-            try {
-                const key = `fastHardwarePreferredModel_${type}`;
-                const stored = window.localStorage?.getItem(key);
-                if (stored && window.modelConfigManager.getModelByName(stored)) {
-                    return stored;
-                }
-            } catch (error) {
-                console.warn('⚠️ 读取聊天层模型偏好失败:', error.message);
-            }
-            return fallbackName;
-        };
-
-        this.defaultChatModel = getPreferred('chat', defaultChatModel?.name || this.defaultChatModel);
-        this.defaultThinkingModel = getPreferred('thinking', defaultThinkingModel?.name || this.defaultThinkingModel);
-        this.defaultVisualModel = getPreferred('visual', defaultVisualModel?.name || this.defaultVisualModel);
+        this.defaultChatModel = preferredChatName || defaultChatModel?.name || this.defaultChatModel;
+        this.defaultVisualModel = defaultVisualModel?.name || this.defaultChatModel;
 
         if (!this.selectedModel || !window.modelConfigManager.getModelByName(this.selectedModel)) {
             this.selectedModel = this.defaultChatModel;
@@ -748,11 +734,17 @@ class ChatManager {
         const currentModelInfo = window.modelConfigManager.getModelByName(this.selectedModel);
         if (currentModelInfo) {
             this.updateModelDisplay(currentModelInfo);
+        } else {
+            const modelNameElement = document.getElementById('current-model');
+            if (modelNameElement) {
+                modelNameElement.textContent = '未选择模型';
+                modelNameElement.title = '请先在系统设置中配置 AI 模型服务';
+            }
         }
 
         console.debug('✅ 模型配置已同步到聊天管理器:', {
+            providerId: detail?.syncStatus?.providerId || window.modelConfigManager.getCurrentProviderId(),
             defaultChatModel: this.defaultChatModel,
-            defaultThinkingModel: this.defaultThinkingModel,
             defaultVisualModel: this.defaultVisualModel,
             selectedModel: this.selectedModel,
             source: detail?.syncStatus?.source || 'unknown'
@@ -1997,7 +1989,7 @@ class ChatManager {
      * 多轮工作区工具循环；成功返回用户可见 Markdown，失败返回 null 以回退单轮流式。
      * @param {Array<{role:string, content: unknown}>} messages
      * @param {string} model
-     * @param {{ siliconFlowEnableThinking?: boolean, stream?: boolean, directReplyStyle?: string }} [apiOptions]
+     * @param {{ stream?: boolean, directReplyStyle?: string }} [apiOptions]
      * @param {{ norm: string, sep: string, path: string }} meta
      * @param {number|null} [traceMessageId] - 追踪气泡 id，用于展示与 agent-loop 同形的 tool 折叠块
      * @returns {Promise<string|null>}
@@ -2017,14 +2009,14 @@ class ChatManager {
 
             const useStream =
                 traceMessageId != null &&
-                typeof window.electronAPI?.onSiliconflowChatStream === 'function';
+                typeof window.electronAPI?.onLlmChatStream === 'function';
 
             this._workspaceLoopStreamBuf = '';
             this._cancelWorkspaceLoopStreamRaf();
 
             let unsubscribeStream = null;
             if (useStream) {
-                unsubscribeStream = window.electronAPI.onSiliconflowChatStream((payload) => {
+                unsubscribeStream = window.electronAPI.onLlmChatStream((payload) => {
                     if (this.isInterrupted) return;
                     const delta = typeof payload?.delta === 'string' ? payload.delta : '';
                     if (!delta) return;
@@ -2156,7 +2148,7 @@ class ChatManager {
      * @param {string} userMessage
      * @param {string} model
      * @param {Array} images
-     * @param {{ progressMode?: string, directReplyStyle?: string, siliconFlowEnableThinking?: boolean, stream?: boolean }} [apiOptions]
+     * @param {{ progressMode?: string, directReplyStyle?: string, stream?: boolean }} [apiOptions]
      * @returns {Promise<void>}
      */
     async simulateAIResponse(userMessage, model, images, apiOptions = {}) {
@@ -2299,7 +2291,7 @@ class ChatManager {
      * @param {string} userMessage - 用户消息
      * @param {string} model - 使用的模型
      * @param {Array} images - 上传的图片信息数组
-     * @param {{ siliconFlowEnableThinking?: boolean, stream?: boolean, directReplyStyle?: 'brief'|'shortDefault' }} [apiOptions] - 传入主进程；`stream:false` 关闭 SSE（内部摘要等）
+     * @param {{ stream?: boolean, directReplyStyle?: 'brief'|'shortDefault' }} [apiOptions] - 传入主进程；`stream:false` 关闭 SSE（内部摘要等）
      * @returns {Promise<string>} AI回复内容
      */
     async generateAIResponse(userMessage, model, images, apiOptions = {}) {
@@ -2578,19 +2570,13 @@ class ChatManager {
 
             const callOpts = { stream: true, ...apiOptions };
             console.log('[chat-api] chatWithAI stream:', callOpts.stream !== false);
-            console.log(
-                '[chat-api] chatWithAI 入参 siliconFlowEnableThinking:',
-                typeof callOpts.siliconFlowEnableThinking === 'boolean'
-                    ? callOpts.siliconFlowEnableThinking
-                    : '未设置（由主进程 resolveSiliconFlowEnableThinking 与模型白名单决定实际是否写入）'
-            );
 
             let unsubscribeStream = null;
             if (
                 callOpts.stream !== false &&
-                typeof window.electronAPI?.onSiliconflowChatStream === 'function'
+                typeof window.electronAPI?.onLlmChatStream === 'function'
             ) {
-                unsubscribeStream = window.electronAPI.onSiliconflowChatStream((payload) => {
+                unsubscribeStream = window.electronAPI.onLlmChatStream((payload) => {
                     const delta = typeof payload?.delta === 'string' ? payload.delta : '';
                     if (!delta) return;
                     this._scheduleTypingStreamPreviewAppend(delta);
@@ -2906,7 +2892,6 @@ class ChatManager {
                 model: this.selectedModel
             });
             await this.simulateAIResponse(messageContent, this.selectedModel, userMessage.images, {
-                siliconFlowEnableThinking: false,
                 progressMode: 'chitchat'
             });
             return;
@@ -2917,7 +2902,6 @@ class ChatManager {
                 model: this.selectedModel
             });
             await this.simulateAIResponse(messageContent, this.selectedModel, userMessage.images, {
-                siliconFlowEnableThinking: false,
                 progressMode: 'brief',
                 directReplyStyle: 'brief'
             });
@@ -2949,7 +2933,6 @@ class ChatManager {
             model: this.selectedModel
         });
         await this.simulateAIResponse(messageContent, this.selectedModel, userMessage.images, {
-            siliconFlowEnableThinking: false,
             progressMode: 'direct',
             directReplyStyle: 'shortDefault'
         });
@@ -4780,14 +4763,14 @@ class ChatManager {
         console.log('✅ 已设置 this.selectedModel =', this.selectedModel);
 
         if (window.modelConfigManager) {
-            const info = window.modelConfigManager.getModelByName(model);
-            const appType = info?.appType || info?.type || typeOrDesc || 'chat';
-            try {
-                const key = `fastHardwarePreferredModel_${appType}`;
-                window.localStorage?.setItem(key, model);
-                console.log('💾 已保存模型偏好:', key, model);
-            } catch (error) {
-                console.warn('⚠️ 保存模型偏好失败:', error.message);
+            if (typeof window.modelConfigManager.savePreferredModelName === 'function') {
+                window.modelConfigManager.savePreferredModelName(model);
+            } else {
+                try {
+                    window.localStorage?.setItem('fastHardwarePreferredModel_chat', model);
+                } catch (error) {
+                    console.warn('⚠️ 保存模型偏好失败:', error.message);
+                }
             }
         }
 

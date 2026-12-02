@@ -115,6 +115,18 @@
                     <section class="canvas-section">
                         <div class="canvas-header">
                             <h2>电路设计画布</h2>
+                            <div class="canvas-wire-status" id="canvas-wire-status" hidden>
+                                <span class="wire-status-dot" id="wire-status-dot"></span>
+                                <span class="wire-status-end">
+                                    <span class="wire-status-comp" id="wire-status-src-comp"></span>
+                                    <span class="wire-status-pin" id="wire-status-src-pin"></span>
+                                </span>
+                                <span class="wire-status-arrow" aria-hidden="true">↔</span>
+                                <span class="wire-status-end">
+                                    <span class="wire-status-comp" id="wire-status-tgt-comp"></span>
+                                    <span class="wire-status-pin" id="wire-status-tgt-pin"></span>
+                                </span>
+                            </div>
                             <div class="canvas-tools">
                                 <button class="tool-btn" id="reset-view">重置视图</button>
                                 <button class="tool-btn" id="firmware-code">固件代码</button>
@@ -186,7 +198,7 @@
 
                                 <div class="model-selector">
                                     <button class="control-btn model-select-btn" id="model-select" title="选择AI模型">
-                                        <span class="model-name" id="current-model">Chat/Qwen3.5-27B</span>
+                                        <span class="model-name" id="current-model">加载模型中...</span>
                                         <span class="btn-icon"><img src="" alt="切换" width="14" height="14" data-icon="chevron-up"></span>
                                     </button>
                                 </div>
@@ -198,7 +210,7 @@
 
                             <!-- 模型选择下拉框 -->
                             <div class="model-dropdown" id="model-dropdown">
-                                <!-- 模型选项将从 model_config.json 动态加载 -->
+                                <!-- 模型选项将从当前激活的 AI 服务商动态加载 -->
                             </div>
                         </div>
                     </section>
@@ -433,47 +445,38 @@
                             </div>
                         </div>
 
-                        <!-- API设置卡片 -->
+                        <!-- AI 模型服务设置卡片 -->
                         <div class="setting-card api-card compact-setting-card">
                             <div class="card-header">
                                 <div class="card-icon">
-                                    <span class="icon"><img src="" alt="SiliconFlow API" width="22" height="22" data-icon="bolt"></span>
+                                    <span class="icon"><img src="" alt="AI 模型服务" width="22" height="22" data-icon="bolt"></span>
                                 </div>
                                 <div class="card-info">
-                                    <h3>SiliconFlow API</h3>
-                                    <p>配置 SiliconFlow API 密钥</p>
+                                    <h3>AI 模型服务</h3>
+                                    <p id="api-provider-subtitle">配置大模型服务商或自定义接口</p>
                                 </div>
                             </div>
-                            <div class="card-content">
+                            <div class="card-content api-card-content">
                                 <div class="api-status" id="api-key-status">
                                     <div class="status-badge status-unset">
                                         <span class="status-dot"></span>
                                         未配置
                                     </div>
-                                    <p class="status-text">需要API密钥才能使用AI功能</p>
+                                    <p class="status-text">配置服务商与密钥后即可使用 AI 助手</p>
                                 </div>
-                            </div>
-                            <div class="card-actions api-card-actions">
-                                <div class="api-card-actions-row">
-                                    <button class="btn btn-secondary surface-action-btn" id="configure-api-key">
-                                        <span class="btn-icon"><img src="" alt="配置密钥" width="16" height="16" data-icon="bolt"></span>
-                                        配置密钥
+                                <div class="storage-path-row api-endpoint-row">
+                                    <input
+                                        type="text"
+                                        id="api-endpoint-display"
+                                        class="path-input api-endpoint-input"
+                                        readonly
+                                        placeholder="尚未配置接口地址"
+                                    />
+                                    <button class="btn btn-primary api-configure-btn" id="configure-api-key">
+                                        <span class="btn-icon"><img src="" alt="配置服务" width="16" height="16" data-icon="bolt"></span>
+                                        配置服务
                                     </button>
-                                    <div
-                                        class="api-thinking-toggle-wrap"
-                                        title="开启后：对 SiliconFlow 上支持 enable_thinking 的模型发送思考链；关闭可显著提速。纯 Instruct 或不支持该参数的模型通常会忽略此字段（非 SiliconFlow 提供商不适用）。"
-                                    >
-                                        <span class="api-thinking-label">模型思考</span>
-                                        <label class="switch-toggle">
-                                            <input type="checkbox" id="siliconflow-enable-thinking-toggle" />
-                                            <span class="switch-slider"></span>
-                                        </label>
-                                    </div>
                                 </div>
-                                <p class="api-thinking-hint">
-                                    默认关闭。各家 API 参数不同：本应用仅对接 SiliconFlow，使用官方字段
-                                    <code>enable_thinking</code>。
-                                </p>
                             </div>
                         </div>
 
@@ -1049,6 +1052,7 @@
     <script src="scripts/model-config.js"></script>
     <script src="scripts/floating-panel.js"></script>
     <script src="scripts/tabs.js"></script>
+    <script src="scripts/wire-router.js"></script>
     <script src="scripts/canvas.js"></script>
     <script src="scripts/skills-progress-bus.js"></script>
     <script src="scripts/canvas-snapshot-for-firmware.js"></script>
